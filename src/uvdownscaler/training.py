@@ -1,0 +1,500 @@
+"""PyTorch Lightning modules and end-to-end training orchestration."""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+from typing import Any, Literal, cast
+
+import lightning as L
+import torch
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+from lightning.pytorch.loggers import TensorBoardLogger
+from torch import Tensor
+from torch.utils.data import DataLoader
+
+from uvdownscaler.checkpoint import load_checkpoint_bundle, save_checkpoint_bundle
+from uvdownscaler.config import ProjectConfig
+from uvdownscaler.data import (
+    NetCDFCatalog,
+    ResidualStatistics,
+    TrainingStatistics,
+    UVDownscalerDataset,
+    compute_training_statistics,
+    make_dataloader,
+)
+from uvdownscaler.errors import ConfigurationError, DataValidationError
+from uvdownscaler.models.deterministic import (
+    DeterministicUNet,
+    build_deterministic_input,
+    compose_deterministic,
+    deterministic_loss,
+)
+from uvdownscaler.models.diffusion import EDMPrecond, edm_training_loss, sample_noise_sigmas
+
+
+def normalize_wind(values: Tensor, statistics: TrainingStatistics) -> Tensor:
+    """Normalize physical ``[...,2,H,W]`` wind with channel-wise training statistics."""
+
+    means = values.new_tensor([statistics.wind.u_mean, statistics.wind.v_mean]).view(
+        *([1] * (values.ndim - 3)), 2, 1, 1
+    )
+    stds = values.new_tensor([statistics.wind.u_std, statistics.wind.v_std]).view(
+        *([1] * (values.ndim - 3)), 2, 1, 1
+    )
+    return (values - means) / stds
+
+
+def unnormalize_wind(values: Tensor, statistics: TrainingStatistics) -> Tensor:
+    """Convert normalized wind to physical units using train-only statistics."""
+
+    means = values.new_tensor([statistics.wind.u_mean, statistics.wind.v_mean]).view(
+        *([1] * (values.ndim - 3)), 2, 1, 1
+    )
+    stds = values.new_tensor([statistics.wind.u_std, statistics.wind.v_std]).view(
+        *([1] * (values.ndim - 3)), 2, 1, 1
+    )
+    return values * stds + means
+
+
+class UVDataModule(L.LightningDataModule):
+    """Lightning data module wrapping the online random-access NetCDF datasets."""
+
+    def __init__(
+        self,
+        config: ProjectConfig,
+        statistics: TrainingStatistics | None = None,
+        *,
+        batch_size: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.statistics = statistics
+        self.batch_size = config.data.batch_size if batch_size is None else batch_size
+        self.catalog: NetCDFCatalog | None = None
+        self.train_dataset: UVDownscalerDataset | None = None
+        self.val_dataset: UVDownscalerDataset | None = None
+        self.test_dataset: UVDownscalerDataset | None = None
+
+    def setup(self, stage: str | None = None) -> None:
+        if self.statistics is None:
+            raise DataValidationError(
+                "Training statistics must be computed from the train split before setup."
+            )
+        if self.catalog is None:
+            self.catalog = NetCDFCatalog(self.config)
+        if stage in {None, "fit"} and self.train_dataset is None:
+            self.train_dataset = UVDownscalerDataset(self.catalog, "train", self.statistics)
+        if stage in {None, "fit"} and self.val_dataset is None:
+            self.val_dataset = UVDownscalerDataset(self.catalog, "val", self.statistics)
+        if stage in {None, "test"} and self.test_dataset is None:
+            self.test_dataset = UVDownscalerDataset(self.catalog, "test", self.statistics)
+
+    def train_dataloader(self) -> DataLoader[dict[str, Tensor]]:
+        assert self.train_dataset is not None
+        return make_dataloader(
+            self.train_dataset, self.config, shuffle=True, batch_size=self.batch_size
+        )
+
+    def val_dataloader(self) -> DataLoader[dict[str, Tensor]]:
+        assert self.val_dataset is not None
+        return make_dataloader(
+            self.val_dataset, self.config, shuffle=False, batch_size=self.batch_size
+        )
+
+    def test_dataloader(self) -> DataLoader[dict[str, Tensor]]:
+        assert self.test_dataset is not None
+        return make_dataloader(
+            self.test_dataset, self.config, shuffle=False, batch_size=self.batch_size
+        )
+
+
+def _optimizer_and_scheduler(
+    module: L.LightningModule, learning_rate: float, weight_decay: float, max_epochs: int
+) -> tuple[torch.optim.Optimizer, dict[str, Any]]:
+    optimizer = torch.optim.AdamW(
+        (parameter for parameter in module.parameters() if parameter.requires_grad),
+        lr=learning_rate,
+        weight_decay=weight_decay,
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max_epochs)
+    return optimizer, {"scheduler": scheduler, "interval": "epoch"}
+
+
+class DeterministicLightningModule(L.LightningModule):
+    """Stage-one masked land/sea residual trainer."""
+
+    def __init__(self, config: ProjectConfig, statistics: TrainingStatistics) -> None:
+        super().__init__()
+        self.config = config
+        self.statistics = statistics
+        self.model = DeterministicUNet(
+            base_channels=config.model.base_channels,
+            depth=config.model.depth,
+            dropout=config.model.dropout,
+        )
+        self.save_hyperparameters(ignore=["statistics"])
+
+    def _model_input(self, batch: dict[str, Tensor]) -> Tensor:
+        return build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
+
+    def training_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
+        del batch_index
+        residual_target = batch["target"] - batch["baseline"]
+        residual_prediction = self.model(self._model_input(batch))
+        loss, land_loss, sea_loss = deterministic_loss(
+            residual_prediction,
+            residual_target,
+            batch["mask"],
+            gradient_weight=self.config.deterministic.gradient_loss_weight,
+        )
+        self.log("train_loss", loss, prog_bar=True, batch_size=batch["mask"].shape[0])
+        self.log("train_land_loss", land_loss, batch_size=batch["mask"].shape[0])
+        self.log("train_sea_loss", sea_loss, batch_size=batch["mask"].shape[0])
+        return loss
+
+    def validation_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
+        del batch_index
+        residual_target = batch["target"] - batch["baseline"]
+        residual_prediction = self.model(self._model_input(batch))
+        loss, _, _ = deterministic_loss(
+            residual_prediction,
+            residual_target,
+            batch["mask"],
+            gradient_weight=0.0,
+        )
+        prediction = compose_deterministic(batch["baseline"], residual_prediction, batch["mask"])
+        normalized_rmse = torch.sqrt(((prediction - batch["target"]) ** 2).mean())
+        self.log(
+            "val_loss",
+            loss,
+            prog_bar=True,
+            batch_size=batch["mask"].shape[0],
+            sync_dist=True,
+        )
+        self.log(
+            "val_normalized_rmse",
+            normalized_rmse,
+            batch_size=batch["mask"].shape[0],
+            sync_dist=True,
+        )
+        return loss
+
+    def configure_optimizers(self) -> Any:
+        return _optimizer_and_scheduler(
+            self,
+            self.config.deterministic.learning_rate,
+            self.config.deterministic.weight_decay,
+            self.config.deterministic.max_epochs,
+        )
+
+
+def _selected_residual(residual: Tensor, mask: Tensor) -> Tensor:
+    return torch.where(mask > 0.5, residual[:, :2], residual[:, 2:])
+
+
+@torch.no_grad()
+def deterministic_physical_prediction(
+    deterministic: DeterministicUNet,
+    batch: dict[str, Tensor],
+    statistics: TrainingStatistics,
+) -> tuple[Tensor, Tensor]:
+    """Return physical deterministic prediction and its normalized combined residual."""
+
+    model_input = build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
+    residual = deterministic(model_input)
+    selected_normalized = _selected_residual(residual, batch["mask"])
+    prediction_normalized = batch["baseline"] + selected_normalized
+    return unnormalize_wind(prediction_normalized, statistics), selected_normalized
+
+
+def compute_residual_statistics(
+    deterministic: DeterministicUNet,
+    dataloader: DataLoader[dict[str, Tensor]],
+    statistics: TrainingStatistics,
+    device: torch.device,
+) -> ResidualStatistics:
+    """Compute truth-minus-prediction centering and EDM scale over train targets."""
+
+    deterministic.eval().to(device)
+    sum_residual = torch.zeros(2, dtype=torch.float64, device=device)
+    sum_square = torch.zeros(2, dtype=torch.float64, device=device)
+    count = 0
+    for batch in dataloader:
+        moved = {key: value.to(device, non_blocking=True) for key, value in batch.items()}
+        prediction, _ = deterministic_physical_prediction(deterministic, moved, statistics)
+        residual = moved["raw_target"] - prediction
+        sum_residual += residual.double().sum(dim=(0, 2, 3))
+        sum_square += residual.double().square().sum(dim=(0, 2, 3))
+        count += residual.shape[0] * residual.shape[2] * residual.shape[3]
+    means = sum_residual / count
+    variances = (sum_square / count - means**2).clamp_min(0.0)
+    sigma_data = float(torch.sqrt(variances.mean()))
+    if not math.isfinite(sigma_data) or sigma_data <= torch.finfo(torch.float32).eps:
+        raise DataValidationError("Computed deterministic residual sigma_data is invalid.")
+    return ResidualStatistics(float(means[0]), float(means[1]), sigma_data)
+
+
+class DiffusionLightningModule(L.LightningModule):
+    """Stage-two EDM residual diffusion with a frozen deterministic model."""
+
+    def __init__(
+        self,
+        config: ProjectConfig,
+        statistics: TrainingStatistics,
+        deterministic: DeterministicUNet,
+        residual_statistics: ResidualStatistics,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.statistics = statistics
+        self.deterministic = deterministic
+        self.deterministic.eval()
+        for parameter in self.deterministic.parameters():
+            parameter.requires_grad_(False)
+        self.residual_statistics = residual_statistics
+        self.denoiser = EDMPrecond(
+            sigma_data=residual_statistics.sigma_data,
+            condition_channels=10,
+            base_channels=config.model.base_channels,
+            depth=config.model.depth,
+            dropout=config.model.dropout,
+        )
+        self.save_hyperparameters(ignore=["statistics", "deterministic", "residual_statistics"])
+
+    def train(self, mode: bool = True) -> DiffusionLightningModule:
+        super().train(mode)
+        self.deterministic.eval()
+        return self
+
+    def diffusion_batch(self, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor, Tensor]:
+        """Build centered residuals and ten-channel conditions."""
+
+        prediction, deterministic_residual = deterministic_physical_prediction(
+            self.deterministic, batch, self.statistics
+        )
+        base_condition = build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
+        condition = torch.cat((base_condition, deterministic_residual), dim=1)
+        centered_target = batch["raw_target"] - prediction
+        centered_target = centered_target - centered_target.new_tensor(
+            [self.residual_statistics.u_mean, self.residual_statistics.v_mean]
+        ).view(1, 2, 1, 1)
+        return centered_target, condition, torch.ones_like(batch["mask"])
+
+    def training_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
+        del batch_index
+        target, condition, validity = self.diffusion_batch(batch)
+        sigmas = sample_noise_sigmas(
+            target.shape[0],
+            p_mean=self.config.diffusion.p_mean,
+            p_std=self.config.diffusion.p_std,
+            device=target.device,
+        )
+        loss = edm_training_loss(self.denoiser, target, sigmas, condition, validity)
+        gradient_weight = self.config.diffusion.gradient_loss_weight
+        if gradient_weight > 0:
+            sigma_view = sigmas.view(-1, 1, 1, 1)
+            noisy = target + torch.randn_like(target) * sigma_view
+            prediction = self.denoiser(noisy, sigmas, condition)
+            gradient_loss = (
+                (prediction[..., :, 1:] - prediction[..., :, :-1])
+                - (target[..., :, 1:] - target[..., :, :-1])
+            ).abs().mean() + (
+                (prediction[..., 1:, :] - prediction[..., :-1, :])
+                - (target[..., 1:, :] - target[..., :-1, :])
+            ).abs().mean()
+            loss = loss + gradient_weight * gradient_loss
+        self.log("train_loss", loss, prog_bar=True, batch_size=target.shape[0])
+        return loss
+
+    def validation_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
+        del batch_index
+        target, condition, validity = self.diffusion_batch(batch)
+        sigmas = sample_noise_sigmas(
+            target.shape[0],
+            p_mean=self.config.diffusion.p_mean,
+            p_std=self.config.diffusion.p_std,
+            device=target.device,
+        )
+        loss = edm_training_loss(self.denoiser, target, sigmas, condition, validity)
+        self.log(
+            "val_loss",
+            loss,
+            prog_bar=True,
+            batch_size=target.shape[0],
+            sync_dist=True,
+        )
+        return loss
+
+    def configure_optimizers(self) -> Any:
+        return _optimizer_and_scheduler(
+            self,
+            self.config.diffusion.learning_rate,
+            self.config.diffusion.weight_decay,
+            self.config.diffusion.max_epochs,
+        )
+
+
+def validate_accelerator(config: ProjectConfig) -> None:
+    """Fail explicitly when GPU was requested but is unavailable."""
+
+    if config.training.accelerator == "gpu" and not torch.cuda.is_available():
+        raise ConfigurationError(
+            "training.accelerator=gpu was explicitly requested, but torch.cuda.is_available() "
+            "is false. No CPU fallback is performed."
+        )
+    if config.training.accelerator not in {"gpu", "cpu"}:
+        raise ConfigurationError("training.accelerator must be 'gpu' or 'cpu'.")
+
+
+def _make_trainer(config: ProjectConfig, stage: Literal["deterministic", "diffusion"]) -> L.Trainer:
+    validate_accelerator(config)
+    devices = config.training.devices
+    if isinstance(devices, int):
+        device_count = devices
+        lightning_devices: list[int] | str | int = devices
+    elif isinstance(devices, str):
+        if devices != "auto":
+            raise ConfigurationError("training.devices must be an integer, tuple, or 'auto'.")
+        device_count = max(torch.cuda.device_count(), 1)
+        lightning_devices = devices
+    else:
+        device_count = len(devices)
+        lightning_devices = list(devices)
+    if config.training.accelerator == "gpu" and torch.cuda.device_count() < device_count:
+        raise ConfigurationError(
+            f"Configured {device_count} GPU devices, but only {torch.cuda.device_count()} are visible."
+        )
+    checkpoint_dir = Path(config.training.checkpoint_dir) / stage
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    callbacks = [
+        EarlyStopping(
+            monitor="val_loss",
+            patience=(
+                config.deterministic.early_stopping_patience
+                if stage == "deterministic"
+                else config.diffusion.early_stopping_patience
+            ),
+            mode="min",
+        ),
+        ModelCheckpoint(
+            dirpath=checkpoint_dir,
+            filename=f"{stage}-best-{{epoch:03d}}-{{val_loss:.5f}}",
+            monitor="val_loss",
+            mode="min",
+            save_top_k=1,
+            save_last=True,
+        ),
+    ]
+    logger = TensorBoardLogger(config.training.log_dir, name=stage)
+    return L.Trainer(
+        accelerator=config.training.accelerator,
+        devices=lightning_devices,
+        strategy="ddp" if device_count > 1 else "auto",
+        precision=cast(Any, config.training.precision),
+        max_epochs=(
+            config.deterministic.max_epochs
+            if stage == "deterministic"
+            else config.diffusion.max_epochs
+        ),
+        callbacks=callbacks,
+        logger=logger,
+        log_every_n_steps=10,
+        deterministic=False,
+    )
+
+
+def _load_best_weights(trainer: L.Trainer, module: L.LightningModule) -> None:
+    callback = trainer.checkpoint_callback
+    if isinstance(callback, ModelCheckpoint) and callback.best_model_path:
+        checkpoint = torch.load(callback.best_model_path, map_location="cpu", weights_only=False)
+        module.load_state_dict(checkpoint["state_dict"])
+
+
+def residual_computation_device(config: ProjectConfig) -> torch.device:
+    """Choose residual-statistics hardware from configuration, not CUDA availability."""
+
+    if config.training.accelerator != "gpu":
+        return torch.device("cpu")
+    raw_local_rank = os.environ.get("LOCAL_RANK", "0")
+    try:
+        local_rank = int(raw_local_rank)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"LOCAL_RANK must be an integer, received {raw_local_rank!r}."
+        ) from exc
+    if local_rank < 0:
+        raise ConfigurationError(f"LOCAL_RANK cannot be negative, received {local_rank}.")
+    return torch.device(f"cuda:{local_rank}")
+
+
+def train_stage(config: ProjectConfig, stage: Literal["deterministic", "diffusion"]) -> Path:
+    """Run one training stage and write its canonical portable bundle."""
+
+    L.seed_everything(config.training.seed, workers=True)
+    catalog = NetCDFCatalog(config)
+    if stage == "deterministic":
+        statistics = compute_training_statistics(catalog)
+        datamodule = UVDataModule(config, statistics)
+        deterministic_module = DeterministicLightningModule(config, statistics)
+        trainer = _make_trainer(config, stage)
+        trainer.fit(
+            deterministic_module,
+            datamodule=datamodule,
+            ckpt_path=config.training.resume,
+        )
+        if trainer.is_global_zero:
+            _load_best_weights(trainer, deterministic_module)
+            return save_checkpoint_bundle(
+                config.training.deterministic_checkpoint,
+                stage=stage,
+                model=deterministic_module.model,
+                config=config,
+                statistics=statistics,
+                latitude=catalog.high_lat,
+                longitude=catalog.high_lon,
+            )
+        return Path(config.training.deterministic_checkpoint)
+
+    deterministic, statistics, _ = load_checkpoint_bundle(
+        config.training.deterministic_checkpoint, "deterministic"
+    )
+    if not isinstance(deterministic, DeterministicUNet):
+        raise ConfigurationError("Loaded deterministic bundle has an unexpected model type.")
+    datamodule = UVDataModule(config, statistics, batch_size=config.diffusion.train_batch_size)
+    datamodule.setup("fit")
+    assert datamodule.train_dataset is not None
+    residual_device = residual_computation_device(config)
+    residual_loader = DataLoader(
+        datamodule.train_dataset,
+        batch_size=config.diffusion.train_batch_size,
+        shuffle=False,
+        num_workers=0,
+    )
+    residual_statistics = compute_residual_statistics(
+        deterministic, residual_loader, statistics, residual_device
+    )
+    diffusion_module = DiffusionLightningModule(
+        config, statistics, deterministic, residual_statistics
+    )
+    trainer = _make_trainer(config, stage)
+    trainer.fit(
+        diffusion_module,
+        datamodule=datamodule,
+        ckpt_path=config.training.resume,
+    )
+    if trainer.is_global_zero:
+        _load_best_weights(trainer, diffusion_module)
+        return save_checkpoint_bundle(
+            config.training.diffusion_checkpoint,
+            stage=stage,
+            model=diffusion_module.denoiser,
+            config=config,
+            statistics=statistics,
+            latitude=catalog.high_lat,
+            longitude=catalog.high_lon,
+            residual_statistics=residual_statistics,
+            deterministic_model=deterministic,
+        )
+    return Path(config.training.diffusion_checkpoint)

@@ -1,0 +1,168 @@
+"""EDM preconditioning, noise schedule, and deterministic Heun sampling."""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor, nn
+
+from uvdownscaler.models.deterministic import SharedUNetBackbone
+
+
+def edm_schedule(
+    sigma_min: float,
+    sigma_max: float,
+    rho: float,
+    steps: int,
+    *,
+    include_zero: bool = True,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    """Construct an EDM rho schedule from ``sigma_max`` down to ``sigma_min``."""
+
+    if sigma_min <= 0 or sigma_max <= sigma_min or rho <= 0 or steps < 2:
+        raise ValueError("Invalid EDM schedule parameters.")
+    ramp = torch.linspace(0.0, 1.0, steps, device=device)
+    minimum = sigma_min ** (1.0 / rho)
+    maximum = sigma_max ** (1.0 / rho)
+    sigmas = (maximum + ramp * (minimum - maximum)) ** rho
+    if include_zero:
+        sigmas = torch.cat((sigmas, torch.zeros(1, device=sigmas.device, dtype=sigmas.dtype)))
+    return sigmas
+
+
+class EDMPrecond(nn.Module):
+    """EDM preconditioning around a two-channel conditional noise network."""
+
+    def __init__(
+        self,
+        *,
+        sigma_data: float,
+        condition_channels: int = 10,
+        base_channels: int = 32,
+        depth: int = 4,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if sigma_data <= 0:
+            raise ValueError("sigma_data must be positive.")
+        self.sigma_data = float(sigma_data)
+        self.condition_channels = condition_channels
+        self.net = SharedUNetBackbone(
+            2 + condition_channels + 1,
+            2,
+            base_channels=base_channels,
+            depth=depth,
+            dropout=dropout,
+        )
+
+    def forward(self, noisy: Tensor, sigma: Tensor, condition: Tensor) -> Tensor:
+        """Predict the denoised normalized residual for each batch item."""
+
+        if condition.ndim != 4 or condition.shape[1] != self.condition_channels:
+            raise ValueError(
+                f"condition must be [B,{self.condition_channels},H,W], found {tuple(condition.shape)}."
+            )
+        sigma = sigma.reshape(-1, 1, 1, 1).to(dtype=noisy.dtype, device=noisy.device)
+        c_skip = self.sigma_data**2 / (sigma**2 + self.sigma_data**2)
+        c_out = sigma * self.sigma_data / torch.sqrt(sigma**2 + self.sigma_data**2)
+        c_in = 1.0 / torch.sqrt(sigma**2 + self.sigma_data**2)
+        c_noise = 0.25 * torch.log(sigma)
+        sigma_map = c_noise.expand(-1, 1, *noisy.shape[-2:])
+        network_input = torch.cat((c_in * noisy, condition, sigma_map), dim=1)
+        network_output = self.net(network_input)
+        return c_skip * noisy + c_out * network_output
+
+
+def sample_noise_sigmas(
+    count: int,
+    *,
+    p_mean: float,
+    p_std: float,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    """Sample log-normal training noise scales."""
+
+    return torch.exp(torch.randn(count, device=device) * p_std + p_mean)
+
+
+def edm_training_loss(
+    denoiser: EDMPrecond,
+    residual_target: Tensor,
+    sigma: Tensor,
+    condition: Tensor,
+    validity: Tensor,
+) -> Tensor:
+    """Masked EDM denoising loss with both wind components weighted equally."""
+
+    sigma_view = sigma.reshape(-1, 1, 1, 1)
+    noisy = residual_target + torch.randn_like(residual_target) * sigma_view
+    denoised = denoiser(noisy, sigma, condition)
+    weights = (sigma_view**2 + denoiser.sigma_data**2) / (sigma_view * denoiser.sigma_data) ** 2
+    expanded_validity = validity.expand_as(residual_target)
+    numerator = (weights * (denoised - residual_target) ** 2 * expanded_validity).sum()
+    denominator = expanded_validity.sum().clamp_min(1.0)
+    return numerator / denominator
+
+
+@torch.no_grad()
+def sample_heun(
+    denoiser: EDMPrecond,
+    condition: Tensor,
+    *,
+    members: int,
+    steps: int,
+    sigma_min: float,
+    sigma_max: float,
+    rho: float,
+    seed: int,
+    member_chunk_size: int | None = None,
+) -> Tensor:
+    """Generate reproducible members with the second-order Heun sampler.
+
+    Returned shape is ``[members, B, 2, H, W]``. Each member starts from independent
+    Gaussian noise while sharing the same deterministic condition. ``member_chunk_size``
+    limits how many members execute through the denoiser at once without changing the
+    sampled noise sequence.
+    """
+
+    if members < 1 or condition.shape[0] < 1:
+        raise ValueError("members and batch size must be positive.")
+    if member_chunk_size is not None and member_chunk_size < 1:
+        raise ValueError("member_chunk_size must be positive.")
+    batch = condition.shape[0]
+    sigmas = edm_schedule(
+        sigma_min, sigma_max, rho, steps, include_zero=True, device=condition.device
+    )
+    generator = torch.Generator(device=condition.device)
+    generator.manual_seed(seed)
+    initial_samples = (
+        torch.randn(
+            (members * batch, 2, *condition.shape[-2:]),
+            generator=generator,
+            device=condition.device,
+            dtype=condition.dtype,
+        )
+        * sigmas[0]
+    )
+    effective_chunk_size = members if member_chunk_size is None else member_chunk_size
+    member_outputs: list[Tensor] = []
+    for start in range(0, members, effective_chunk_size):
+        chunk_members = min(effective_chunk_size, members - start)
+        samples = initial_samples[start * batch : (start + chunk_members) * batch]
+        repeated_condition = condition.repeat(chunk_members, 1, 1, 1)
+        for index in range(len(sigmas) - 1):
+            sigma = sigmas[index]
+            sigma_next = sigmas[index + 1]
+            sigma_batch = sigma.expand(samples.shape[0])
+            denoised = denoiser(samples, sigma_batch, repeated_condition)
+            derivative = (samples - denoised) / sigma
+            euler = samples + (sigma_next - sigma) * derivative
+            if sigma_next == 0:
+                samples = denoised
+                continue
+            next_batch = sigma_next.expand(samples.shape[0])
+            denoised_next = denoiser(euler, next_batch, repeated_condition)
+            next_derivative = (euler - denoised_next) / sigma_next
+            samples = samples + (sigma_next - sigma) * 0.5 * (derivative + next_derivative)
+        member_outputs.append(samples.reshape(chunk_members, batch, *samples.shape[1:]))
+    return torch.cat(member_outputs, dim=0)

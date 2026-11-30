@@ -1,0 +1,61 @@
+data:
+  root: ${UVDOWNSCALER_DATA_ROOT}
+  low_res_template: uv10_{year}_clipped_LRes.nc
+  combined_low_res: uv10_2019_2022_clipped_LRes.nc
+  high_res_template: uv10_{year}_clipped_HR.nc
+  static_file: fj_HR.nc
+  low_res_variables: [u10, v10]
+  high_res_variables: [u_10m, v_10m]
+  history_hours: 2
+  batch_size: 8
+  num_workers: 4
+  pin_memory: true
+  persistent_workers: true
+
+model:
+  base_channels: 32
+  depth: 3
+  dropout: 0.0
+
+deterministic:
+  learning_rate: 1.0e-4
+  weight_decay: 1.0e-5
+  max_epochs: 100
+  gradient_loss_weight: 0.1
+  early_stopping_patience: 12
+
+diffusion:
+  train_batch_size: 1
+  inference_batch_size: 1
+  member_chunk_size: 1
+  sigma_min: 0.002
+  sigma_max: 80.0
+  rho: 7.0
+  p_mean: -1.2
+  p_std: 1.2
+  learning_rate: 1.0e-4
+  weight_decay: 1.0e-5
+  max_epochs: 100
+  gradient_loss_weight: 0.1
+  early_stopping_patience: 12
+  sampler_steps: 18
+  ensemble_members: 16
+  seed: 20261130
+
+training:
+  accelerator: gpu
+  devices: 1
+  precision: 16-mixed
+  log_dir: outputs/logs
+  checkpoint_dir: outputs/checkpoints
+  deterministic_checkpoint: outputs/checkpoints/deterministic.ckpt
+  diffusion_checkpoint: outputs/checkpoints/diffusion.ckpt
+  resume: null
+  seed: 20261130
+
+evaluation:
+  wind_direction_min_speed: 0.5
+
+output:
+  directory: outputs/predictions
+  save_members: false

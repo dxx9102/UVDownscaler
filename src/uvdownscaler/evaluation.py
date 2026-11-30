@@ -1,0 +1,252 @@
+"""Deterministic and ensemble evaluation metrics."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor
+from torch.utils.data import DataLoader
+
+from uvdownscaler.config import ProjectConfig
+from uvdownscaler.data import NetCDFCatalog, UVDownscalerDataset, close_worker_files
+from uvdownscaler.inference import (
+    Stage,
+    WindInference,
+    diffusion_batch_seed,
+    inference_loader_batch_size,
+    resolve_device,
+)
+
+
+@dataclass
+class _RegionAccumulator:
+    count: int = 0
+    absolute_error: float = 0.0
+    squared_error: float = 0.0
+    bias: float = 0.0
+    wind_squared_error: float = 0.0
+    wind_direction_absolute_error: float = 0.0
+    wind_direction_count: int = 0
+    crps: float = 0.0
+    crps_count: int = 0
+    spread: float = 0.0
+    skill: float = 0.0
+    spread_skill_count: int = 0
+    spread_sum: float = 0.0
+    skill_sum: float = 0.0
+    spread_square_sum: float = 0.0
+    skill_square_sum: float = 0.0
+    spread_skill_product: float = 0.0
+
+    def add_deterministic(
+        self,
+        prediction: Tensor,
+        target: Tensor,
+        validity: Tensor,
+        wind_direction_min_speed: float,
+    ) -> None:
+        valid = validity.expand_as(prediction)
+        count = int(valid.sum().item())
+        if count == 0:
+            return
+        error = prediction - target
+        self.count += count
+        self.absolute_error += float((error.abs() * valid).sum().item())
+        self.squared_error += float((error.square() * valid).sum().item())
+        self.bias += float((error * valid).sum().item())
+        wind_error = torch.linalg.vector_norm(
+            prediction, dim=1, keepdim=True
+        ) - torch.linalg.vector_norm(target, dim=1, keepdim=True)
+        self.wind_squared_error += float((wind_error.square() * validity).sum().item())
+
+        prediction_speed = torch.linalg.vector_norm(prediction, dim=1, keepdim=True)
+        target_speed = torch.linalg.vector_norm(target, dim=1, keepdim=True)
+        direction_valid = (
+            (validity.expand_as(prediction_speed) > 0.5)
+            & (prediction_speed >= wind_direction_min_speed)
+            & (target_speed >= wind_direction_min_speed)
+        )
+        prediction_angle = torch.atan2(prediction[:, 1:2], prediction[:, 0:1])
+        target_angle = torch.atan2(target[:, 1:2], target[:, 0:1])
+        direction_error = (
+            torch.remainder(prediction_angle - target_angle + math.pi, 2.0 * math.pi) - math.pi
+        )
+        self.wind_direction_absolute_error += float(
+            (direction_error.abs() * direction_valid).sum().item()
+        )
+        self.wind_direction_count += int(direction_valid.sum().item())
+
+    def add_ensemble(
+        self, members: Tensor, target: Tensor, validity: Tensor, prediction: Tensor
+    ) -> None:
+        member_count = members.shape[0]
+        valid = validity.expand_as(target)
+        point_crps = (members - target.unsqueeze(0)).abs().mean(dim=0)
+        sorted_members = members.sort(dim=0).values
+        rank = torch.arange(member_count, device=members.device, dtype=members.dtype).view(
+            member_count, 1, 1, 1, 1
+        )
+        pairwise_sum = (sorted_members * (2.0 * rank - member_count + 1.0)).sum(dim=0)
+        point_crps = point_crps - pairwise_sum / (member_count * (member_count - 1.0))
+        crps_count = int(valid.sum().item())
+        self.crps += float((point_crps * valid).sum().item())
+        self.crps_count += crps_count
+
+        ensemble_variance = members.var(dim=0, unbiased=False).mean(dim=1, keepdim=True)
+        point_spread = torch.sqrt(ensemble_variance.clamp_min(0.0))
+        point_skill = torch.linalg.vector_norm(prediction - target, dim=1, keepdim=True)
+        valid_skill = validity.expand_as(point_skill)
+        count = int(valid_skill.sum().item())
+        if count == 0:
+            return
+        spread_values = (point_spread * valid_skill).sum(dim=(1, 2, 3)) / valid_skill.sum(
+            dim=(1, 2, 3)
+        )
+        skill_values = (point_skill * valid_skill).sum(dim=(1, 2, 3)) / valid_skill.sum(
+            dim=(1, 2, 3)
+        )
+        self.spread_skill_count += int(spread_values.numel())
+        self.spread_sum += float(spread_values.sum().item())
+        self.skill_sum += float(skill_values.sum().item())
+        self.spread_square_sum += float(spread_values.square().sum().item())
+        self.skill_square_sum += float(skill_values.square().sum().item())
+        self.spread_skill_product += float((spread_values * skill_values).sum().item())
+
+    def result(self, ensemble: bool) -> dict[str, float | None]:
+        if self.count == 0:
+            return {}
+        result = {
+            "rmse": math.sqrt(self.squared_error / (2.0 * self.count)),
+            "mae": self.absolute_error / (2.0 * self.count),
+            "bias": self.bias / (2.0 * self.count),
+            "wind_speed_rmse": math.sqrt(self.wind_squared_error / self.count),
+            "wind_direction_mae_deg": (
+                math.degrees(self.wind_direction_absolute_error / self.wind_direction_count)
+                if self.wind_direction_count
+                else None
+            ),
+        }
+        if ensemble and self.crps_count:
+            result["crps"] = self.crps / (2.0 * self.crps_count)
+            mean_spread = self.spread_sum / self.spread_skill_count
+            mean_skill = self.skill_sum / self.spread_skill_count
+            result["spread"] = mean_spread
+            result["spread_skill"] = mean_spread / mean_skill if mean_skill > 0 else 0.0
+            covariance = (
+                self.spread_skill_product / self.spread_skill_count - mean_spread * mean_skill
+            )
+            variance_spread = self.spread_square_sum / self.spread_skill_count - mean_spread**2
+            variance_skill = self.skill_square_sum / self.spread_skill_count - mean_skill**2
+            denominator = math.sqrt(max(variance_spread * variance_skill, 0.0))
+            result["spread_skill_correlation"] = (
+                covariance / denominator if denominator > 0 else 0.0
+            )
+        return result
+
+
+def evaluate_split(
+    config: ProjectConfig,
+    *,
+    stage: Stage,
+    checkpoint: str,
+    split: str,
+    device_request: str = "auto",
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate one split and return all/land/sea metrics."""
+
+    device = resolve_device(device_request)
+    catalog = NetCDFCatalog(config)
+    diffusion_values: dict[str, float | int] = {
+        "sampler_steps": config.diffusion.sampler_steps,
+        "ensemble_members": config.diffusion.ensemble_members,
+        "member_chunk_size": config.diffusion.member_chunk_size,
+        "seed": config.diffusion.seed,
+        "sigma_min": config.diffusion.sigma_min,
+        "sigma_max": config.diffusion.sigma_max,
+        "rho": config.diffusion.rho,
+    }
+    inference = WindInference(stage, checkpoint, device, diffusion_values, config)
+    if list(catalog.shape) != inference.payload["grid"]["shape"]:
+        raise ValueError(
+            f"Checkpoint grid shape {inference.payload['grid']['shape']} does not match {catalog.shape}."
+        )
+    if not np.allclose(
+        catalog.high_lat, inference.payload["grid"]["latitude"].numpy(), equal_nan=False
+    ) or not np.allclose(
+        catalog.high_lon, inference.payload["grid"]["longitude"].numpy(), equal_nan=False
+    ):
+        raise ValueError("Checkpoint coordinates do not match source target coordinates.")
+    dataset = UVDownscalerDataset(catalog, split, inference.statistics)
+    if limit is not None:
+        dataset.times = dataset.times[:limit]
+    loader = DataLoader(
+        dataset,
+        batch_size=inference_loader_batch_size(config, stage),
+        shuffle=False,
+        num_workers=0,
+    )
+    accumulators = {
+        "all": _RegionAccumulator(),
+        "land": _RegionAccumulator(),
+        "sea": _RegionAccumulator(),
+    }
+    for batch_index, batch in enumerate(loader):
+        moved = {key: value.to(device) for key, value in batch.items()}
+        mask = moved["mask"]
+        if stage == "deterministic":
+            prediction = inference.deterministic_batch(moved)
+            for name, validity in (
+                ("all", torch.ones_like(mask)),
+                ("land", mask),
+                ("sea", 1.0 - mask),
+            ):
+                accumulators[name].add_deterministic(
+                    prediction,
+                    moved["raw_target"],
+                    validity,
+                    config.evaluation.wind_direction_min_speed,
+                )
+        else:
+            members, prediction = inference.diffusion_ensemble(
+                moved, seed=diffusion_batch_seed(inference.seed, batch_index)
+            )
+            for name, validity in (
+                ("all", torch.ones_like(mask)),
+                ("land", mask),
+                ("sea", 1.0 - mask),
+            ):
+                accumulators[name].add_deterministic(
+                    prediction,
+                    moved["raw_target"],
+                    validity,
+                    config.evaluation.wind_direction_min_speed,
+                )
+                accumulators[name].add_ensemble(members, moved["raw_target"], validity, prediction)
+    close_worker_files(dataset)
+    return {
+        "stage": stage,
+        "split": split,
+        "samples": len(dataset),
+        "ensemble_members": inference.members if stage == "diffusion" else 1,
+        "metrics": {
+            name: accumulator.result(ensemble=stage == "diffusion")
+            for name, accumulator in accumulators.items()
+        },
+    }
+
+
+def write_metrics(result: dict[str, Any], path: str | Path) -> None:
+    """Write evaluation metrics as readable JSON."""
+
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )

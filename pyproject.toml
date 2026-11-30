@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uvdownscaler"
+version = "0.1.0"
+description = "Deterministic and residual diffusion downscaling for ERA5 wind fields"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "numpy>=1.26,<2.0",
+  "xarray>=2024.3,<2025.0",
+  "netCDF4>=1.6,<2.0",
+  "PyYAML>=6.0,<7.0",
+  "torch==2.3.1",
+  "lightning>=2.3,<2.4",
+  "tensorboard>=2.16,<3.0",
+  "setuptools<81",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9", "ruff>=0.6,<1", "mypy>=1.10,<2"]
+
+[project.scripts]
+uvdownscaler = "uvdownscaler.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_configs = true
+check_untyped_defs = true
+no_implicit_optional = true
+exclude = ["^build/"]
+
+[[tool.mypy.overrides]]
+module = ["netCDF4.*", "lightning.*", "xarray.*", "yaml"]
+ignore_missing_imports = true

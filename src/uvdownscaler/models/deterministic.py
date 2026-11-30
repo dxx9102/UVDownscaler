@@ -1,0 +1,230 @@
+"""Shared-backbone deterministic U-Net with separate land and sea heads."""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+
+def _group_count(channels: int) -> int:
+    """Choose the largest GroupNorm divisor no greater than eight."""
+
+    return max(divisor for divisor in range(1, min(8, channels) + 1) if channels % divisor == 0)
+
+
+class ConvBlock(nn.Module):
+    """Two 3x3 convolutions with normalization and SiLU activation."""
+
+    def __init__(self, in_channels: int, out_channels: int, dropout: float = 0.0) -> None:
+        super().__init__()
+        layers: list[nn.Module] = [
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1),
+            nn.GroupNorm(num_groups=_group_count(out_channels), num_channels=out_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
+            nn.GroupNorm(num_groups=_group_count(out_channels), num_channels=out_channels),
+            nn.SiLU(inplace=True),
+        ]
+        if dropout > 0:
+            layers.append(nn.Dropout2d(dropout))
+        self.layers = nn.Sequential(*layers)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        return self.layers(inputs)
+
+
+class DownBlock(nn.Module):
+    """Strided convolution followed by feature refinement."""
+
+    def __init__(self, in_channels: int, out_channels: int, dropout: float) -> None:
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1),
+            nn.GroupNorm(num_groups=_group_count(out_channels), num_channels=out_channels),
+            nn.SiLU(inplace=True),
+            ConvBlock(out_channels, out_channels, dropout),
+        )
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        return self.layers(inputs)
+
+
+class UpBlock(nn.Module):
+    """Transposed convolution, skip concatenation, and refinement."""
+
+    def __init__(
+        self, in_channels: int, skip_channels: int, out_channels: int, dropout: float
+    ) -> None:
+        super().__init__()
+        self.upsample = nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2)
+        self.refine = ConvBlock(out_channels + skip_channels, out_channels, dropout)
+
+    def forward(self, inputs: Tensor, skip: Tensor) -> Tensor:
+        upsampled = self.upsample(inputs)
+        if upsampled.shape[-2:] != skip.shape[-2:]:
+            upsampled = F.interpolate(
+                upsampled, size=skip.shape[-2:], mode="bilinear", align_corners=False
+            )
+        return self.refine(torch.cat((upsampled, skip), dim=1))
+
+
+class SharedUNetBackbone(nn.Module):
+    """Reflection-padded U-Net shared by deterministic heads and diffusion denoising."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        *,
+        base_channels: int = 32,
+        depth: int = 4,
+        dropout: float = 0.0,
+        pad_multiple: int | None = None,
+    ) -> None:
+        super().__init__()
+        if base_channels < 4 or depth < 1:
+            raise ValueError("base_channels must be at least 4 and depth at least 1.")
+        self.pad_multiple = pad_multiple or 2**depth
+        channels = [base_channels * 2 ** min(level, 3) for level in range(depth + 1)]
+        self.stem = ConvBlock(in_channels, channels[0], dropout)
+        self.down_blocks = nn.ModuleList(
+            [DownBlock(channels[index], channels[index + 1], dropout) for index in range(depth)]
+        )
+        self.bottleneck = ConvBlock(channels[-1], channels[-1], dropout)
+        self.up_blocks = nn.ModuleList(
+            [
+                UpBlock(channels[index + 1], channels[index], channels[index], dropout)
+                for index in reversed(range(depth))
+            ]
+        )
+        self.output = nn.Conv2d(channels[0], out_channels, kernel_size=1)
+
+    def _padding(self, height: int, width: int) -> tuple[int, int, int, int]:
+        pad_height = (-height) % self.pad_multiple
+        pad_width = (-width) % self.pad_multiple
+        top = pad_height // 2
+        bottom = pad_height - top
+        left = pad_width // 2
+        right = pad_width - left
+        return left, right, top, bottom
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        if inputs.ndim != 4:
+            raise ValueError(f"U-Net inputs must be [B,C,H,W], found {tuple(inputs.shape)}.")
+        original_height, original_width = inputs.shape[-2:]
+        left, right, top, bottom = self._padding(original_height, original_width)
+        if left or right or top or bottom:
+            inputs = F.pad(inputs, (left, right, top, bottom), mode="reflect")
+        features = [self.stem(inputs)]
+        current = features[0]
+        for block in self.down_blocks:
+            current = block(current)
+            features.append(current)
+        current = self.bottleneck(current)
+        for block, skip in zip(self.up_blocks, reversed(features[:-1]), strict=True):
+            current = block(current, skip)
+        result = self.output(current)
+        return result[..., top : top + original_height, left : left + original_width]
+
+
+class DeterministicUNet(nn.Module):
+    """Predict normalized land and sea residual wind heads from eight channels."""
+
+    input_channels = 8
+    output_channels = 4
+
+    def __init__(
+        self,
+        *,
+        base_channels: int = 32,
+        depth: int = 4,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.backbone = SharedUNetBackbone(
+            self.input_channels,
+            base_channels,
+            base_channels=base_channels,
+            depth=depth,
+            dropout=dropout,
+        )
+        self.land_head = nn.Conv2d(base_channels, 2, kernel_size=1)
+        self.sea_head = nn.Conv2d(base_channels, 2, kernel_size=1)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        """Return ``[land_u, land_v, sea_u, sea_v]`` normalized residuals."""
+
+        shared = self.backbone(inputs)
+        return torch.cat((self.land_head(shared), self.sea_head(shared)), dim=1)
+
+
+def build_deterministic_input(wind: Tensor, terrain: Tensor, mask: Tensor) -> Tensor:
+    """Flatten three wind times and append normalized terrain and binary mask."""
+
+    if wind.ndim != 5 or wind.shape[1:3] != (3, 2):
+        raise ValueError(f"wind must be [B,3,2,H,W], found {tuple(wind.shape)}.")
+    if terrain.ndim != 4 or terrain.shape[1] != 1 or mask.ndim != 4 or mask.shape[1] != 1:
+        raise ValueError("terrain and mask must both be [B,1,H,W].")
+    return torch.cat((wind.flatten(1, 2), terrain, mask), dim=1)
+
+
+def compose_deterministic(baseline: Tensor, residual: Tensor, mask: Tensor) -> Tensor:
+    """Hard-select land/sea residual heads and add them to the current wind."""
+
+    if residual.ndim != 4 or residual.shape[1] != 4:
+        raise ValueError(f"residual must be [B,4,H,W], found {tuple(residual.shape)}.")
+    if baseline.shape != (residual.shape[0], 2, *residual.shape[-2:]):
+        raise ValueError("baseline must be [B,2,H,W] matching the residual grid.")
+    if mask.shape != (residual.shape[0], 1, *residual.shape[-2:]):
+        raise ValueError("mask must be [B,1,H,W] matching the residual grid.")
+    land_selected = residual[:, :2]
+    sea_selected = residual[:, 2:]
+    selected = torch.where(mask > 0.5, land_selected, sea_selected)
+    return baseline + selected
+
+
+def wind_component_loss(
+    prediction: Tensor,
+    target: Tensor,
+    validity: Tensor,
+    gradient_weight: float,
+) -> Tensor:
+    """Masked SmoothL1 plus horizontal-gradient loss for one sea/land component."""
+
+    valid = validity.expand_as(prediction)
+    valid_count = valid.sum().clamp_min(1.0)
+    pointwise = F.smooth_l1_loss(prediction, target, reduction="none")
+    value_loss = (pointwise * valid).sum() / valid_count
+    prediction_dx = prediction[..., :, 1:] - prediction[..., :, :-1]
+    target_dx = target[..., :, 1:] - target[..., :, :-1]
+    valid_dx = valid[..., :, 1:] * valid[..., :, :-1]
+    prediction_dy = prediction[..., 1:, :] - prediction[..., :-1, :]
+    target_dy = target[..., 1:, :] - target[..., :-1, :]
+    valid_dy = valid[..., 1:, :] * valid[..., :-1, :]
+    gradient_numerator = ((prediction_dx - target_dx).abs() * valid_dx).sum() + (
+        (prediction_dy - target_dy).abs() * valid_dy
+    ).sum()
+    gradient_denominator = valid_dx.sum() + valid_dy.sum()
+    gradient_loss = gradient_numerator / gradient_denominator.clamp_min(1.0)
+    return value_loss + gradient_weight * gradient_loss
+
+
+def deterministic_loss(
+    residual_prediction: Tensor,
+    residual_target: Tensor,
+    mask: Tensor,
+    *,
+    gradient_weight: float = 0.1,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return total, land, and sea losses with equal head weighting."""
+
+    land_valid = mask[:, :1]
+    sea_valid = 1.0 - land_valid
+    land_loss = wind_component_loss(
+        residual_prediction[:, :2], residual_target, land_valid, gradient_weight
+    )
+    sea_loss = wind_component_loss(
+        residual_prediction[:, 2:], residual_target, sea_valid, gradient_weight
+    )
+    return 0.5 * (land_loss + sea_loss), land_loss, sea_loss

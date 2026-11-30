@@ -1,0 +1,170 @@
+"""Versioned, self-describing checkpoint bundles."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+import torch
+
+from uvdownscaler.config import ModelConfig, ProjectConfig
+from uvdownscaler.data import ResidualStatistics, TrainingStatistics, data_contract
+from uvdownscaler.errors import CheckpointCompatibilityError
+from uvdownscaler.models.deterministic import DeterministicUNet
+from uvdownscaler.models.diffusion import EDMPrecond
+
+BUNDLE_SCHEMA_VERSION = 1
+Stage = Literal["deterministic", "diffusion"]
+
+
+def save_checkpoint_bundle(
+    path: str | Path,
+    *,
+    stage: Stage,
+    model: torch.nn.Module,
+    config: ProjectConfig,
+    statistics: TrainingStatistics,
+    latitude: Any,
+    longitude: Any,
+    residual_statistics: ResidualStatistics | None = None,
+    deterministic_model: torch.nn.Module | None = None,
+) -> Path:
+    """Save a portable bundle without embedding the machine-specific data root."""
+
+    if stage not in {"deterministic", "diffusion"}:
+        raise ValueError(f"Unknown checkpoint stage: {stage}")
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    serialized_config = config.to_dict()
+    serialized_config["data"]["root"] = "${UVDOWNSCALER_DATA_ROOT}"
+    payload: dict[str, Any] = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "stage": stage,
+        "model_state_dict": model.state_dict(),
+        "model_config": {
+            "base_channels": config.model.base_channels,
+            "depth": config.model.depth,
+            "dropout": config.model.dropout,
+        },
+        "config": serialized_config,
+        "training_statistics": statistics.to_dict(),
+        "data_contract": data_contract(config),
+        "grid": {
+            "latitude": torch.as_tensor(latitude, dtype=torch.float64).clone(),
+            "longitude": torch.as_tensor(longitude, dtype=torch.float64).clone(),
+            "shape": [len(latitude), len(longitude)],
+            "time": "target time t; inputs at t-2h, t-1h, t",
+        },
+        "residual_statistics": (
+            residual_statistics.to_dict() if residual_statistics is not None else None
+        ),
+        "deterministic_model_state_dict": (
+            deterministic_model.state_dict() if deterministic_model is not None else None
+        ),
+    }
+    torch.save(payload, destination)
+    return destination
+
+
+def load_checkpoint_payload(path: str | Path) -> dict[str, Any]:
+    """Load and minimally validate a bundle, with actionable corruption errors."""
+
+    source = Path(path)
+    if not source.is_file():
+        raise CheckpointCompatibilityError(f"Checkpoint does not exist: {source}")
+    try:
+        payload = torch.load(source, map_location="cpu", weights_only=False)
+    except Exception as exc:
+        raise CheckpointCompatibilityError(f"Cannot load checkpoint {source}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise CheckpointCompatibilityError(f"Checkpoint {source} is not a UVDownscaler bundle.")
+    required = {
+        "schema_version",
+        "stage",
+        "model_state_dict",
+        "model_config",
+        "config",
+        "training_statistics",
+        "data_contract",
+        "grid",
+    }
+    missing = sorted(required - set(payload))
+    if missing:
+        raise CheckpointCompatibilityError(
+            f"Checkpoint {source} is missing required fields: {', '.join(missing)}."
+        )
+    if payload["schema_version"] != BUNDLE_SCHEMA_VERSION:
+        raise CheckpointCompatibilityError(
+            f"Unsupported checkpoint schema {payload['schema_version']}; "
+            f"expected {BUNDLE_SCHEMA_VERSION}."
+        )
+    return payload
+
+
+def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> torch.nn.Module:
+    """Construct the correct model after strict stage/channel/grid-compatible checks."""
+
+    if payload["stage"] != expected_stage:
+        raise CheckpointCompatibilityError(
+            f"Checkpoint stage is {payload['stage']!r}, but {expected_stage!r} was requested."
+        )
+    model_config = ModelConfig(**payload["model_config"])
+    contract = payload["data_contract"]
+    expected_channels = [
+        "u_t-2",
+        "v_t-2",
+        "u_t-1",
+        "v_t-1",
+        "u_t",
+        "v_t",
+        "terrain_signed_log1p_normalized",
+        "land_sea_mask",
+    ]
+    if contract.get("model_channels") != expected_channels:
+        raise CheckpointCompatibilityError("Checkpoint input channel order is incompatible.")
+    if contract.get("history_hours") != 2:
+        raise CheckpointCompatibilityError(
+            "Checkpoint was trained with an incompatible time history."
+        )
+    if expected_stage == "deterministic":
+        model: torch.nn.Module = DeterministicUNet(**payload["model_config"])
+    else:
+        residual = payload.get("residual_statistics")
+        if not residual or float(residual.get("sigma_data", 0.0)) <= 0:
+            raise CheckpointCompatibilityError(
+                "Diffusion checkpoint has no valid residual sigma_data."
+            )
+        model = EDMPrecond(
+            sigma_data=float(residual["sigma_data"]),
+            condition_channels=10,
+            base_channels=model_config.base_channels,
+            depth=model_config.depth,
+            dropout=model_config.dropout,
+        )
+    try:
+        model.load_state_dict(payload["model_state_dict"], strict=True)
+    except RuntimeError as exc:
+        raise CheckpointCompatibilityError(f"Checkpoint weights are incompatible: {exc}") from exc
+    return model
+
+
+def load_checkpoint_bundle(
+    path: str | Path, expected_stage: Stage
+) -> tuple[torch.nn.Module, TrainingStatistics, dict[str, Any]]:
+    """Load model, statistics, and metadata for evaluation or prediction."""
+
+    payload = load_checkpoint_payload(path)
+    model = build_model_from_payload(payload, expected_stage)
+    statistics = TrainingStatistics.from_dict(payload["training_statistics"])
+    if payload["grid"].get("longitude") is None or payload["grid"].get("latitude") is None:
+        raise CheckpointCompatibilityError("Checkpoint grid metadata is incomplete.")
+    return model, statistics, payload
+
+
+def residual_statistics_from_payload(payload: dict[str, Any]) -> ResidualStatistics:
+    """Decode diffusion residual controls from a validated payload."""
+
+    value = payload.get("residual_statistics")
+    if value is None:
+        raise CheckpointCompatibilityError("Checkpoint does not contain residual statistics.")
+    return ResidualStatistics.from_dict(value)
