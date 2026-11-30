@@ -1,7 +1,12 @@
 from __future__ import annotations
 
-import torch
+import math
 
+import pytest
+import torch
+from torch.nn import functional as F
+
+import uvdownscaler.models.deterministic as deterministic_models
 from uvdownscaler.config import ProjectConfig
 from uvdownscaler.data import (
     NetCDFCatalog,
@@ -13,6 +18,10 @@ from uvdownscaler.models.deterministic import (
     DeterministicUNet,
     compose_deterministic,
     deterministic_loss,
+    deterministic_loss_breakdown,
+    wind_component_loss,
+    wind_direction_loss,
+    wind_speed_loss,
 )
 from uvdownscaler.models.diffusion import EDMPrecond, edm_schedule, sample_heun
 from uvdownscaler.training import (
@@ -21,6 +30,14 @@ from uvdownscaler.training import (
     UVDataModule,
     residual_computation_device,
 )
+
+
+def _wind_vectors(angles_degrees: list[float], speeds: list[float]) -> torch.Tensor:
+    values = [
+        [speed * math.cos(math.radians(angle)), speed * math.sin(math.radians(angle))]
+        for angle, speed in zip(angles_degrees, speeds, strict=True)
+    ]
+    return torch.tensor(values, dtype=torch.float32).T.reshape(1, 2, 1, -1)
 
 
 def test_unet_non_divisible_shapes_backward_and_hard_selection() -> None:
@@ -56,6 +73,154 @@ def test_unet_non_divisible_shapes_backward_and_hard_selection() -> None:
         parameter.grad is not None and parameter.grad.abs().sum() > 0
         for parameter in model.backbone.time_mlp.parameters()
     )
+
+
+def test_zero_physical_weights_match_legacy_deterministic_loss_exactly() -> None:
+    generator = torch.Generator().manual_seed(7)
+    residual_prediction = torch.randn(2, 4, 5, 7, generator=generator)
+    residual_target = torch.randn(2, 2, 5, 7, generator=generator)
+    mask = (torch.rand(2, 1, 5, 7, generator=generator) > 0.5).float()
+
+    land_expected = wind_component_loss(
+        residual_prediction[:, :2], residual_target, mask[:, :1], 0.1
+    )
+    sea_expected = wind_component_loss(
+        residual_prediction[:, 2:], residual_target, 1.0 - mask[:, :1], 0.1
+    )
+    total_expected = 0.5 * (land_expected + sea_expected)
+    total, land, sea = deterministic_loss(
+        residual_prediction,
+        residual_target,
+        mask,
+        gradient_weight=0.1,
+        direction_loss_weight=0.0,
+        speed_loss_weight=0.0,
+    )
+    assert torch.equal(total, total_expected)
+    assert torch.equal(land, land_expected)
+    assert torch.equal(sea, sea_expected)
+
+
+def test_wind_direction_loss_handles_circular_geometry_and_truth_speed_mask() -> None:
+    validity = torch.ones(1, 1, 1, 1)
+    same_direction = wind_direction_loss(
+        _wind_vectors([0.0], [2.0]),
+        _wind_vectors([0.0], [5.0]),
+        validity,
+    )
+    opposite_direction = wind_direction_loss(
+        _wind_vectors([0.0], [2.0]),
+        _wind_vectors([180.0], [5.0]),
+        validity,
+    )
+    wrapped_direction = wind_direction_loss(
+        _wind_vectors([1.0], [2.0]),
+        _wind_vectors([359.0], [5.0]),
+        validity,
+    )
+    assert same_direction == 0.0
+    assert opposite_direction == pytest.approx(2.0, abs=1e-6)
+    assert wrapped_direction == pytest.approx(1.0 - math.cos(math.radians(2.0)), abs=1e-6)
+
+    below_threshold = wind_direction_loss(
+        _wind_vectors([0.0, 0.0], [2.0, 2.0]),
+        _wind_vectors([180.0, 0.0], [0.49, 5.0]),
+        torch.tensor([1.0, 1.0]).view(1, 1, 1, 2),
+        min_speed_mps=0.5,
+    )
+    assert below_threshold == 0.0
+
+    speed_weighted = wind_direction_loss(
+        _wind_vectors([0.0, 0.0], [2.0, 2.0]),
+        _wind_vectors([0.0, 180.0], [1.0, 3.0]),
+        torch.ones(1, 1, 1, 2),
+    )
+    assert speed_weighted == pytest.approx(1.5, abs=1e-6)
+
+
+def test_wind_direction_loss_without_valid_cells_is_finite_and_differentiable() -> None:
+    prediction = _wind_vectors([0.0, 90.0], [2.0, 3.0]).requires_grad_()
+    target = _wind_vectors([180.0, 0.0], [0.1, 0.2])
+    loss = wind_direction_loss(
+        prediction,
+        target,
+        torch.ones(1, 1, 1, 2),
+        min_speed_mps=0.5,
+    )
+    assert torch.isfinite(loss)
+    assert loss == 0.0
+    loss.backward()
+    assert prediction.grad is not None
+    assert torch.isfinite(prediction.grad).all()
+
+
+def test_physical_wind_losses_mixed_precision_and_zero_vector_are_finite() -> None:
+    prediction = torch.tensor(
+        [[[[0.0, 2.0]], [[0.0, 0.0]]]], dtype=torch.float16, requires_grad=True
+    )
+    target = _wind_vectors([180.0, 0.0], [5.0, 1.0])
+    validity = torch.ones(1, 1, 1, 2)
+    for loss_function in (wind_direction_loss, wind_speed_loss):
+        loss = loss_function(prediction, target, validity)
+        assert torch.isfinite(loss)
+        loss.backward(retain_graph=True)
+        assert prediction.grad is not None
+        assert torch.isfinite(prediction.grad).all()
+
+
+def test_wind_speed_loss_matches_masked_smooth_l1_in_physical_units() -> None:
+    prediction = _wind_vectors([0.0, 0.0], [2.0, 5.0])
+    target = _wind_vectors([0.0, 0.0], [1.0, 2.0])
+    both = wind_speed_loss(prediction, target, torch.ones(1, 1, 1, 2))
+    first_only = wind_speed_loss(
+        prediction,
+        target,
+        torch.tensor([1.0, 0.0]).view(1, 1, 1, 2),
+    )
+    assert both == pytest.approx(1.5, abs=1e-6)
+    assert first_only == pytest.approx(0.5, abs=1e-6)
+
+
+def test_deterministic_breakdown_combines_land_sea_and_physical_terms() -> None:
+    mask = torch.tensor([1.0, 0.0]).view(1, 1, 1, 2)
+    residual_prediction = torch.tensor([1.0, 0.0, 0.0, 4.0]).view(1, 4, 1, 1).repeat(1, 1, 1, 2)
+    residual_target = torch.zeros(1, 2, 1, 2)
+    physical_prediction = _wind_vectors([0.0, 0.0], [2.0, 5.0])
+    physical_target = _wind_vectors([10.0, 20.0], [1.0, 2.0])
+    direction_weight = 0.5
+    speed_weight = 0.2
+
+    breakdown = deterministic_loss_breakdown(
+        residual_prediction,
+        residual_target,
+        mask,
+        gradient_weight=0.0,
+        direction_loss_weight=direction_weight,
+        speed_loss_weight=speed_weight,
+        physical_prediction=physical_prediction,
+        physical_target=physical_target,
+    )
+    land_base = F.smooth_l1_loss(
+        residual_prediction[:, :2, :, :1], residual_target[:, :, :, :1], reduction="mean"
+    )
+    sea_base = F.smooth_l1_loss(
+        residual_prediction[:, 2:, :, 1:], residual_target[:, :, :, 1:], reduction="mean"
+    )
+    land_direction = 1.0 - math.cos(math.radians(10.0))
+    sea_direction = 1.0 - math.cos(math.radians(20.0))
+    land_speed = 0.5
+    sea_speed = 2.5
+    expected_land = land_base + direction_weight * land_direction + speed_weight * land_speed
+    expected_sea = sea_base + direction_weight * sea_direction + speed_weight * sea_speed
+    expected_total = 0.5 * (expected_land + expected_sea)
+    assert breakdown.land == pytest.approx(float(expected_land), abs=1e-6)
+    assert breakdown.sea == pytest.approx(float(expected_sea), abs=1e-6)
+    assert breakdown.total == pytest.approx(float(expected_total), abs=1e-6)
+    assert breakdown.base == pytest.approx(float(0.5 * (land_base + sea_base)), abs=1e-6)
+    assert breakdown.direction == pytest.approx(
+        direction_weight * 0.5 * (land_direction + sea_direction), abs=1e-6
+    )
+    assert breakdown.speed == pytest.approx(speed_weight * 0.5 * (land_speed + sea_speed), abs=1e-6)
 
 
 def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
@@ -140,20 +305,57 @@ def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
 
 
 def test_real_dataset_deterministic_and_diffusion_training_steps(
-    project_config: ProjectConfig,
+    project_config: ProjectConfig, monkeypatch
 ) -> None:
+    project_config.deterministic.direction_loss_weight = 0.05
+    project_config.deterministic.speed_loss_weight = 0.1
     catalog = NetCDFCatalog(project_config)
     statistics = compute_training_statistics(catalog)
     dataset = UVDownscalerDataset(catalog, "train", statistics)
     batch = torch.utils.data.default_collate([dataset[0], dataset[1]])
 
     deterministic_module = DeterministicLightningModule(project_config, statistics)
+    training_calls: list[tuple[str, torch.Tensor]] = []
+
+    def capture_training_log(name: str, value: torch.Tensor, **kwargs) -> None:
+        del kwargs
+        training_calls.append((name, value))
+
+    monkeypatch.setattr(deterministic_module, "log", capture_training_log)
     deterministic_loss = deterministic_module.training_step(batch, 0)
     deterministic_loss.backward()
+    assert {name for name, _ in training_calls} == {
+        "train_loss",
+        "train_land_loss",
+        "train_sea_loss",
+        "train_base_loss",
+        "train_direction_loss",
+        "train_speed_loss",
+    }
+    logged = {name: value for name, value in training_calls}
+    assert logged["train_direction_loss"] > 0
+    assert logged["train_speed_loss"] > 0
+    assert float(logged["train_loss"].detach()) == pytest.approx(
+        float(
+            (
+                logged["train_base_loss"]
+                + logged["train_direction_loss"]
+                + logged["train_speed_loss"]
+            ).detach()
+        )
+    )
     assert any(
         parameter.grad is not None and torch.isfinite(parameter.grad).all()
         for parameter in deterministic_module.parameters()
     )
+    training_calls.clear()
+    project_config.deterministic.direction_loss_weight = 0.0
+    project_config.deterministic.speed_loss_weight = 0.0
+    zero_weight_loss = deterministic_module.training_step(batch, 0)
+    logged = {name: value for name, value in training_calls}
+    assert logged["train_direction_loss"] == 0.0
+    assert logged["train_speed_loss"] == 0.0
+    assert torch.equal(zero_weight_loss, logged["train_base_loss"])
 
     diffusion_module = DiffusionLightningModule(
         project_config,
@@ -188,6 +390,8 @@ def test_residual_statistics_device_follows_configuration(
 def test_validation_metrics_synchronize_across_ranks(
     project_config: ProjectConfig, monkeypatch
 ) -> None:
+    project_config.deterministic.direction_loss_weight = 0.05
+    project_config.deterministic.speed_loss_weight = 0.1
     catalog = NetCDFCatalog(project_config)
     statistics = compute_training_statistics(catalog)
     dataset = UVDownscalerDataset(catalog, "train", statistics)
@@ -197,16 +401,42 @@ def test_validation_metrics_synchronize_across_ranks(
     deterministic_calls: list[tuple[str, dict[str, torch.Tensor | bool | int]]] = []
 
     def capture_deterministic(name: str, value: torch.Tensor, **kwargs) -> None:
-        del value
-        deterministic_calls.append((name, kwargs))
+        deterministic_calls.append((name, {"value": value, **kwargs}))
 
     monkeypatch.setattr(deterministic, "log", capture_deterministic)
+    gradient_weights: list[float] = []
+    original_component_loss = deterministic_models.wind_component_loss
+
+    def capture_component_loss(
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        validity: torch.Tensor,
+        gradient_weight: float,
+    ) -> torch.Tensor:
+        gradient_weights.append(gradient_weight)
+        return original_component_loss(prediction, target, validity, gradient_weight)
+
+    monkeypatch.setattr(deterministic_models, "wind_component_loss", capture_component_loss)
     deterministic.validation_step(batch, 0)
     assert {name for name, _ in deterministic_calls} == {
         "val_loss",
+        "val_base_loss",
+        "val_direction_loss",
+        "val_speed_loss",
         "val_normalized_rmse",
     }
     assert all(kwargs.get("sync_dist") is True for _, kwargs in deterministic_calls)
+    assert gradient_weights == [0.0, 0.0]
+    logged = {name: kwargs["value"] for name, kwargs in deterministic_calls}
+    assert logged["val_direction_loss"] > 0
+    assert logged["val_speed_loss"] > 0
+    assert float(logged["val_loss"].detach()) == pytest.approx(
+        float(
+            (
+                logged["val_base_loss"] + logged["val_direction_loss"] + logged["val_speed_loss"]
+            ).detach()
+        )
+    )
 
     diffusion = DiffusionLightningModule(
         project_config,

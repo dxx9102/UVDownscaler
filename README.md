@@ -78,6 +78,39 @@ conda run -n uvdownscaler uvdownscaler train \
   --stage deterministic
 ```
 
+确定性阶段的基础损失 `B_k` 保持为区域 `k` 内 masked SmoothL1 与
+`gradient_loss_weight *` masked 水平梯度 L1 之和。可选物理损失在物理 `m s-1`
+空间计算：先将按海陆掩码选择的确定性残差加回 baseline，再用训练统计量反归一化；
+真值使用未归一化的 `raw_target`。
+
+- `deterministic.speed_loss_weight`：风速损失 `S_k` 的权重。`S_k` 是预测与真值风速
+  向量范数之间的 masked PyTorch SmoothL1 损失，默认 `beta=1`。
+- `deterministic.direction_loss_weight`：方向损失 `D_k` 的权重。方向使用
+  `theta=atan2(v,u)`，最短圆周差为 `atan2(sin(delta_theta), cos(delta_theta))`；
+  `D_k=sum(w_target*(1-cos(delta_theta)))/sum(w_target)`，其中
+  `w_target=mask*target_speed`。
+- `deterministic.direction_min_speed_mps`：方向损失独立使用的真值风速门槛，默认
+  `0.5 m s-1`，与 `evaluation.wind_direction_min_speed` 分开配置。仅按真值风速筛选，
+  不按预测风速筛选；没有有效格点时方向损失为可反传的 0。
+
+每个区域使用 `L_k=B_k+direction_loss_weight*D_k+speed_loss_weight*S_k`，总损失为
+`0.5*(L_land+L_sea)`。验证使用相同的已配置物理项，但不加入水平梯度项；`val_loss`
+仍用于早停和最佳 checkpoint 监控。TensorBoard 分别记录 `train_base_loss`、
+`train_direction_loss`、`train_speed_loss` 以及对应的 `val_*` 分项。
+
+两个新增权重默认均为 `0.0`，因此默认行为保持为基础损失主导。可通过现有 `--set`
+启用作为初始对照：
+
+```bash
+conda run -n uvdownscaler uvdownscaler train \
+  --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
+  --stage deterministic \
+  --set deterministic.direction_loss_weight=0.05 \
+  --set deterministic.speed_loss_weight=0.1
+```
+
+上述示例权重只是进行对照实验的起点，不是已验证的最优值；本项目不据此声称精度提升。
+
 训练器使用 AdamW、余弦学习率、早停和 top-1/last checkpoint。结束时生成
 `outputs/checkpoints/deterministic.ckpt` 便携 bundle，包含权重、完整配置、训练统计、
 通道顺序、网格、时间特征版本与顺序以及时间约定。便携 bundle 使用 schema 2；schema 1

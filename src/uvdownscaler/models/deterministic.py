@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -252,21 +254,138 @@ def wind_component_loss(
     return value_loss + gradient_weight * gradient_loss
 
 
+def wind_speed_loss(prediction: Tensor, target: Tensor, validity: Tensor) -> Tensor:
+    """Return masked SmoothL1 loss between physical wind-speed magnitudes."""
+
+    prediction_speed = torch.linalg.vector_norm(prediction, dim=1, keepdim=True)
+    target_speed = torch.linalg.vector_norm(target, dim=1, keepdim=True)
+    valid = validity.expand_as(prediction_speed)
+    pointwise = F.smooth_l1_loss(prediction_speed, target_speed, reduction="none")
+    return (pointwise * valid).sum() / valid.sum().clamp_min(1.0)
+
+
+def wind_direction_loss(
+    prediction: Tensor,
+    target: Tensor,
+    validity: Tensor,
+    *,
+    min_speed_mps: float = 0.5,
+) -> Tensor:
+    """Return target-speed-weighted circular direction loss for physical winds."""
+
+    prediction_speed = torch.linalg.vector_norm(prediction, dim=1, keepdim=True)
+    target_speed = torch.linalg.vector_norm(target, dim=1, keepdim=True)
+    valid = validity * (target_speed >= min_speed_mps).to(validity.dtype)
+    nonzero_prediction = prediction_speed > torch.finfo(prediction_speed.dtype).eps
+    prediction_u = torch.where(nonzero_prediction, prediction[:, 0:1], 1.0)
+    prediction_v = torch.where(nonzero_prediction, prediction[:, 1:2], 0.0)
+    prediction_direction = torch.atan2(prediction_v, prediction_u)
+    target_direction = torch.atan2(target[:, 1:2], target[:, 0:1])
+    delta = target_direction - prediction_direction
+    shortest_delta = torch.atan2(torch.sin(delta), torch.cos(delta))
+    weights = valid * target_speed
+    denominator = weights.sum()
+    numerator = (weights * (1.0 - torch.cos(shortest_delta))).sum()
+    return numerator / denominator.clamp_min(torch.finfo(denominator.dtype).tiny)
+
+
+@dataclass(frozen=True, slots=True)
+class DeterministicLossBreakdown:
+    """Equal-region deterministic loss and its globally averaged components."""
+
+    total: Tensor
+    land: Tensor
+    sea: Tensor
+    base: Tensor
+    direction: Tensor
+    speed: Tensor
+
+
+def deterministic_loss_breakdown(
+    residual_prediction: Tensor,
+    residual_target: Tensor,
+    mask: Tensor,
+    *,
+    gradient_weight: float = 0.1,
+    direction_loss_weight: float = 0.0,
+    speed_loss_weight: float = 0.0,
+    direction_min_speed_mps: float = 0.5,
+    physical_prediction: Tensor | None = None,
+    physical_target: Tensor | None = None,
+) -> DeterministicLossBreakdown:
+    """Compute base and optional physical losses for land and sea regions."""
+
+    land_valid = mask[:, :1]
+    sea_valid = 1.0 - land_valid
+    land_base = wind_component_loss(
+        residual_prediction[:, :2], residual_target, land_valid, gradient_weight
+    )
+    sea_base = wind_component_loss(
+        residual_prediction[:, 2:], residual_target, sea_valid, gradient_weight
+    )
+    zero = land_base.new_zeros(())
+    land_direction = zero
+    sea_direction = zero
+    land_speed = zero
+    sea_speed = zero
+    if direction_loss_weight > 0 or speed_loss_weight > 0:
+        if physical_prediction is None or physical_target is None:
+            raise ValueError("Physical prediction and target are required for physical losses.")
+        if direction_loss_weight > 0:
+            land_direction = wind_direction_loss(
+                physical_prediction,
+                physical_target,
+                land_valid,
+                min_speed_mps=direction_min_speed_mps,
+            )
+            sea_direction = wind_direction_loss(
+                physical_prediction,
+                physical_target,
+                sea_valid,
+                min_speed_mps=direction_min_speed_mps,
+            )
+        if speed_loss_weight > 0:
+            land_speed = wind_speed_loss(physical_prediction, physical_target, land_valid)
+            sea_speed = wind_speed_loss(physical_prediction, physical_target, sea_valid)
+    land_loss = land_base + direction_loss_weight * land_direction + speed_loss_weight * land_speed
+    sea_loss = sea_base + direction_loss_weight * sea_direction + speed_loss_weight * sea_speed
+    base_loss = 0.5 * (land_base + sea_base)
+    direction_loss = 0.5 * (land_direction + sea_direction)
+    speed_loss = 0.5 * (land_speed + sea_speed)
+    total = base_loss + direction_loss_weight * direction_loss + speed_loss_weight * speed_loss
+    return DeterministicLossBreakdown(
+        total=total,
+        land=land_loss,
+        sea=sea_loss,
+        base=base_loss,
+        direction=direction_loss_weight * direction_loss,
+        speed=speed_loss_weight * speed_loss,
+    )
+
+
 def deterministic_loss(
     residual_prediction: Tensor,
     residual_target: Tensor,
     mask: Tensor,
     *,
     gradient_weight: float = 0.1,
+    direction_loss_weight: float = 0.0,
+    speed_loss_weight: float = 0.0,
+    direction_min_speed_mps: float = 0.5,
+    physical_prediction: Tensor | None = None,
+    physical_target: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Return total, land, and sea losses with equal head weighting."""
 
-    land_valid = mask[:, :1]
-    sea_valid = 1.0 - land_valid
-    land_loss = wind_component_loss(
-        residual_prediction[:, :2], residual_target, land_valid, gradient_weight
+    breakdown = deterministic_loss_breakdown(
+        residual_prediction,
+        residual_target,
+        mask,
+        gradient_weight=gradient_weight,
+        direction_loss_weight=direction_loss_weight,
+        speed_loss_weight=speed_loss_weight,
+        direction_min_speed_mps=direction_min_speed_mps,
+        physical_prediction=physical_prediction,
+        physical_target=physical_target,
     )
-    sea_loss = wind_component_loss(
-        residual_prediction[:, 2:], residual_target, sea_valid, gradient_weight
-    )
-    return 0.5 * (land_loss + sea_loss), land_loss, sea_loss
+    return breakdown.total, breakdown.land, breakdown.sea

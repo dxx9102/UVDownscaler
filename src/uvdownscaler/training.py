@@ -26,10 +26,11 @@ from uvdownscaler.data import (
 )
 from uvdownscaler.errors import ConfigurationError, DataValidationError
 from uvdownscaler.models.deterministic import (
+    DeterministicLossBreakdown,
     DeterministicUNet,
     build_deterministic_input,
     compose_deterministic,
-    deterministic_loss,
+    deterministic_loss_breakdown,
 )
 from uvdownscaler.models.diffusion import EDMPrecond, edm_training_loss, sample_noise_sigmas
 
@@ -140,47 +141,98 @@ class DeterministicLightningModule(L.LightningModule):
     def _model_input(self, batch: dict[str, Tensor]) -> Tensor:
         return build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
 
+    def _deterministic_loss_breakdown(
+        self,
+        batch: dict[str, Tensor],
+        residual_prediction: Tensor,
+        *,
+        gradient_weight: float,
+        normalized_prediction: Tensor | None = None,
+    ) -> DeterministicLossBreakdown:
+        use_physical_losses = (
+            self.config.deterministic.direction_loss_weight > 0
+            or self.config.deterministic.speed_loss_weight > 0
+        )
+        physical_prediction = None
+        if use_physical_losses:
+            if normalized_prediction is None:
+                normalized_prediction = compose_deterministic(
+                    batch["baseline"], residual_prediction, batch["mask"]
+                )
+            physical_prediction = unnormalize_wind(normalized_prediction, self.statistics)
+        return deterministic_loss_breakdown(
+            residual_prediction,
+            batch["target"] - batch["baseline"],
+            batch["mask"],
+            gradient_weight=gradient_weight,
+            direction_loss_weight=self.config.deterministic.direction_loss_weight,
+            speed_loss_weight=self.config.deterministic.speed_loss_weight,
+            direction_min_speed_mps=self.config.deterministic.direction_min_speed_mps,
+            physical_prediction=physical_prediction,
+            physical_target=batch["raw_target"] if use_physical_losses else None,
+        )
+
     def training_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
         del batch_index
-        residual_target = batch["target"] - batch["baseline"]
         residual_prediction = self.model(self._model_input(batch), batch["time_features"])
-        loss, land_loss, sea_loss = deterministic_loss(
+        breakdown = self._deterministic_loss_breakdown(
+            batch,
             residual_prediction,
-            residual_target,
-            batch["mask"],
             gradient_weight=self.config.deterministic.gradient_loss_weight,
         )
-        self.log("train_loss", loss, prog_bar=True, batch_size=batch["mask"].shape[0])
-        self.log("train_land_loss", land_loss, batch_size=batch["mask"].shape[0])
-        self.log("train_sea_loss", sea_loss, batch_size=batch["mask"].shape[0])
-        return loss
+        batch_size = batch["mask"].shape[0]
+        self.log("train_loss", breakdown.total, prog_bar=True, batch_size=batch_size)
+        self.log("train_land_loss", breakdown.land, batch_size=batch_size)
+        self.log("train_sea_loss", breakdown.sea, batch_size=batch_size)
+        self.log("train_base_loss", breakdown.base, batch_size=batch_size)
+        self.log("train_direction_loss", breakdown.direction, batch_size=batch_size)
+        self.log("train_speed_loss", breakdown.speed, batch_size=batch_size)
+        return breakdown.total
 
     def validation_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
         del batch_index
-        residual_target = batch["target"] - batch["baseline"]
         residual_prediction = self.model(self._model_input(batch), batch["time_features"])
-        loss, _, _ = deterministic_loss(
-            residual_prediction,
-            residual_target,
-            batch["mask"],
-            gradient_weight=0.0,
-        )
         prediction = compose_deterministic(batch["baseline"], residual_prediction, batch["mask"])
+        breakdown = self._deterministic_loss_breakdown(
+            batch,
+            residual_prediction,
+            gradient_weight=0.0,
+            normalized_prediction=prediction,
+        )
         normalized_rmse = torch.sqrt(((prediction - batch["target"]) ** 2).mean())
+        batch_size = batch["mask"].shape[0]
         self.log(
             "val_loss",
-            loss,
+            breakdown.total,
             prog_bar=True,
-            batch_size=batch["mask"].shape[0],
+            batch_size=batch_size,
+            sync_dist=True,
+        )
+        self.log(
+            "val_base_loss",
+            breakdown.base,
+            batch_size=batch_size,
+            sync_dist=True,
+        )
+        self.log(
+            "val_direction_loss",
+            breakdown.direction,
+            batch_size=batch_size,
+            sync_dist=True,
+        )
+        self.log(
+            "val_speed_loss",
+            breakdown.speed,
+            batch_size=batch_size,
             sync_dist=True,
         )
         self.log(
             "val_normalized_rmse",
             normalized_rmse,
-            batch_size=batch["mask"].shape[0],
+            batch_size=batch_size,
             sync_dist=True,
         )
-        return loss
+        return breakdown.total
 
     def configure_optimizers(self) -> Any:
         return _optimizer_and_scheduler(

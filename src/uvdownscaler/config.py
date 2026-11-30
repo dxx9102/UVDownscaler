@@ -68,6 +68,15 @@ class TrainingStageConfig:
 
 
 @dataclass(slots=True)
+class DeterministicConfig(TrainingStageConfig):
+    """Stage-one optimization and optional physical wind losses."""
+
+    direction_loss_weight: float = 0.0
+    speed_loss_weight: float = 0.0
+    direction_min_speed_mps: float = 0.5
+
+
+@dataclass(slots=True)
 class DiffusionConfig(TrainingStageConfig):
     """EDM noise schedule and ensemble inference settings."""
 
@@ -121,7 +130,7 @@ class ProjectConfig:
     data: DataConfig = field(default_factory=DataConfig)
     split: SplitConfig = field(default_factory=SplitConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
-    deterministic: TrainingStageConfig = field(default_factory=TrainingStageConfig)
+    deterministic: DeterministicConfig = field(default_factory=DeterministicConfig)
     diffusion: DiffusionConfig = field(default_factory=DiffusionConfig)
     training: ExperimentConfig = field(default_factory=ExperimentConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
@@ -230,6 +239,25 @@ def validate_config(config: ProjectConfig) -> None:
         )
     if config.data.batch_size < 1:
         raise ConfigurationError("data.batch_size must be positive.")
+    if (
+        not math.isfinite(config.deterministic.direction_loss_weight)
+        or config.deterministic.direction_loss_weight < 0
+    ):
+        raise ConfigurationError(
+            "deterministic.direction_loss_weight must be finite and non-negative."
+        )
+    if (
+        not math.isfinite(config.deterministic.speed_loss_weight)
+        or config.deterministic.speed_loss_weight < 0
+    ):
+        raise ConfigurationError("deterministic.speed_loss_weight must be finite and non-negative.")
+    if (
+        not math.isfinite(config.deterministic.direction_min_speed_mps)
+        or config.deterministic.direction_min_speed_mps <= 0
+    ):
+        raise ConfigurationError(
+            "deterministic.direction_min_speed_mps must be finite and positive."
+        )
     if config.diffusion.train_batch_size < 1:
         raise ConfigurationError("diffusion.train_batch_size must be positive.")
     if config.diffusion.inference_batch_size < 1:
