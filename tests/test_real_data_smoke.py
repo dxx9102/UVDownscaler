@@ -54,6 +54,7 @@ def test_real_netcdf_and_gpu_stages(tmp_path: Path) -> None:
         )
     )
     assert batch["wind"].shape == (config.diffusion.train_batch_size, 3, 2, 281, 321)
+    assert batch["time_features"].shape == (config.diffusion.train_batch_size, 4)
     assert torch.isfinite(batch["wind"]).all()
 
     device = torch.device("cuda:0")
@@ -66,7 +67,7 @@ def test_real_netcdf_and_gpu_stages(tmp_path: Path) -> None:
     torch.cuda.reset_peak_memory_stats(device)
     with torch.autocast(device_type="cuda", dtype=torch.float16):
         model_input = torch.cat((moved["wind"].flatten(1, 2), moved["terrain"], moved["mask"]), 1)
-        residual = deterministic(model_input)
+        residual = deterministic(model_input, moved["time_features"])
         loss, _, _ = deterministic_loss(
             residual,
             moved["target"] - moved["baseline"],

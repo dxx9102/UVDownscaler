@@ -10,6 +10,11 @@ UVDownscaler 是一个面向福建近海区域的深度学习风场降尺度项�
 - 输入为 `t-2h`、`t-1h`、`t` 三个低分辨率时刻，变量顺序固定为 `u10,v10`。
 - 目标为同一 `t` 的 ICON `u_10m,v_10m`。高分辨率纬度和经度按源文件顺序保留，
   因此降序纬度无需翻转输出。
+- 每个样本还包含目标时间 `t` 的 4 维 `time_features`（float32），顺序固定为
+  `sin_time_of_day,cos_time_of_day,sin_day_position,cos_day_position`。时间按无时区解析值
+  直接使用；`time_of_day` 包含小时、分钟和秒的小数，`day_position` 使用从 0 开始的
+  年内日序加日内小数并除以该年实际天数（365 或 366）。编码版本为
+  `periodic-sin-cos-v1`，并写入 checkpoint 数据契约。
 - 静态变量为 `elevation` 与 `land_sea_mask`，mask 中 `1=land`、`0=sea`。
 - split 由目标时间年份决定：训练 `2019-2022`、验证 `2023`、测试 `2024`。历史
   低分辨率输入允许跨年查询，但目标不能跨 split。2024 年只使用高低分辨率时间交集。
@@ -17,6 +22,12 @@ UVDownscaler 是一个面向福建近海区域的深度学习风场降尺度项�
   不做外推。
 - 地形归一化前执行 `sign(h) * log1p(abs(h))`。风、地形统计量只从训练目标与静态
   地形计算，并写入 checkpoint；验证、测试和预测不会重新拟合统计量。
+
+确定性 U-Net 与扩散 EDM 去噪网络共享带时间 FiLM 的 U-Net 骨干。`time_features`
+先经过 `Linear(4,D) -> SiLU -> Linear(D,D)` 编码，默认 `D=8`，由
+`model.time_embedding_dim` 配置且必须为正数。编码结果以 `x * (1 + scale) + shift`
+调制 stem、每级下采样块、bottleneck 和每级上采样块；所有 FiLM 投影初始为零，因此
+训练开始时为恒等变换。时间向量不作为空间条件通道，扩散网络的空间条件仍为 10 通道。
 
 数据文件不进入仓库。配置中使用 `${UVDOWNSCALER_DATA_ROOT}` 指向数据目录：
 
@@ -69,7 +80,9 @@ conda run -n uvdownscaler uvdownscaler train \
 
 训练器使用 AdamW、余弦学习率、早停和 top-1/last checkpoint。结束时生成
 `outputs/checkpoints/deterministic.ckpt` 便携 bundle，包含权重、完整配置、训练统计、
-通道顺序、网格和时间约定。Lightning 的 epoch checkpoint 可用于断点恢复：
+通道顺序、网格、时间特征版本与顺序以及时间约定。便携 bundle 使用 schema 2；schema 1
+旧 checkpoint 不包含时间 FiLM 契约，会明确报不兼容并需要重新训练。Lightning 的
+epoch checkpoint 可用于断点恢复：
 
 ```bash
 conda run -n uvdownscaler uvdownscaler train \
@@ -81,7 +94,8 @@ conda run -n uvdownscaler uvdownscaler train \
 
 扩散训练读取 `training.deterministic_checkpoint`，冻结阶段一模型。它遍历训练目标并在
 GPU 上计算 `truth - deterministic_prediction` 的均值与 EDM `sigma_data`，然后训练
-预条件去噪网络。条件为三时刻风场、静态场及确定性组合残差。
+预条件去噪网络。条件为三时刻风场、静态场及确定性组合残差，共 10 个空间通道；目标
+时间的 4 维周期特征作为独立输入进入 FiLM，不追加到空间条件张量。
 
 扩散阶段使用独立的 `diffusion.train_batch_size`，默认值为 `1`，避免与确定性阶段的
 `data.batch_size` 耦合。默认值已在单张 V100 16GB、281x321 真实数据和默认网络规模下

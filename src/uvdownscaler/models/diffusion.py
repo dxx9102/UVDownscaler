@@ -41,6 +41,7 @@ class EDMPrecond(nn.Module):
         base_channels: int = 32,
         depth: int = 4,
         dropout: float = 0.0,
+        time_embedding_dim: int = 8,
     ) -> None:
         super().__init__()
         if sigma_data <= 0:
@@ -53,15 +54,20 @@ class EDMPrecond(nn.Module):
             base_channels=base_channels,
             depth=depth,
             dropout=dropout,
+            time_embedding_dim=time_embedding_dim,
         )
 
-    def forward(self, noisy: Tensor, sigma: Tensor, condition: Tensor) -> Tensor:
+    def forward(
+        self, noisy: Tensor, sigma: Tensor, condition: Tensor, time_features: Tensor
+    ) -> Tensor:
         """Predict the denoised normalized residual for each batch item."""
 
         if condition.ndim != 4 or condition.shape[1] != self.condition_channels:
             raise ValueError(
                 f"condition must be [B,{self.condition_channels},H,W], found {tuple(condition.shape)}."
             )
+        if condition.shape[0] != noisy.shape[0]:
+            raise ValueError("condition batch size must match noisy batch size.")
         sigma = sigma.reshape(-1, 1, 1, 1).to(dtype=noisy.dtype, device=noisy.device)
         c_skip = self.sigma_data**2 / (sigma**2 + self.sigma_data**2)
         c_out = sigma * self.sigma_data / torch.sqrt(sigma**2 + self.sigma_data**2)
@@ -69,7 +75,7 @@ class EDMPrecond(nn.Module):
         c_noise = 0.25 * torch.log(sigma)
         sigma_map = c_noise.expand(-1, 1, *noisy.shape[-2:])
         network_input = torch.cat((c_in * noisy, condition, sigma_map), dim=1)
-        network_output = self.net(network_input)
+        network_output = self.net(network_input, time_features)
         return c_skip * noisy + c_out * network_output
 
 
@@ -90,13 +96,14 @@ def edm_training_loss(
     residual_target: Tensor,
     sigma: Tensor,
     condition: Tensor,
+    time_features: Tensor,
     validity: Tensor,
 ) -> Tensor:
     """Masked EDM denoising loss with both wind components weighted equally."""
 
     sigma_view = sigma.reshape(-1, 1, 1, 1)
     noisy = residual_target + torch.randn_like(residual_target) * sigma_view
-    denoised = denoiser(noisy, sigma, condition)
+    denoised = denoiser(noisy, sigma, condition, time_features)
     weights = (sigma_view**2 + denoiser.sigma_data**2) / (sigma_view * denoiser.sigma_data) ** 2
     expanded_validity = validity.expand_as(residual_target)
     numerator = (weights * (denoised - residual_target) ** 2 * expanded_validity).sum()
@@ -115,6 +122,7 @@ def sample_heun(
     sigma_max: float,
     rho: float,
     seed: int,
+    time_features: Tensor,
     member_chunk_size: int | None = None,
 ) -> Tensor:
     """Generate reproducible members with the second-order Heun sampler.
@@ -130,6 +138,10 @@ def sample_heun(
     if member_chunk_size is not None and member_chunk_size < 1:
         raise ValueError("member_chunk_size must be positive.")
     batch = condition.shape[0]
+    if time_features.shape != (batch, 4):
+        raise ValueError(
+            f"time_features must be [B,4] with B={batch}, found {tuple(time_features.shape)}."
+        )
     sigmas = edm_schedule(
         sigma_min, sigma_max, rho, steps, include_zero=True, device=condition.device
     )
@@ -150,18 +162,19 @@ def sample_heun(
         chunk_members = min(effective_chunk_size, members - start)
         samples = initial_samples[start * batch : (start + chunk_members) * batch]
         repeated_condition = condition.repeat(chunk_members, 1, 1, 1)
+        repeated_time_features = time_features.repeat(chunk_members, 1)
         for index in range(len(sigmas) - 1):
             sigma = sigmas[index]
             sigma_next = sigmas[index + 1]
             sigma_batch = sigma.expand(samples.shape[0])
-            denoised = denoiser(samples, sigma_batch, repeated_condition)
+            denoised = denoiser(samples, sigma_batch, repeated_condition, repeated_time_features)
             derivative = (samples - denoised) / sigma
             euler = samples + (sigma_next - sigma) * derivative
             if sigma_next == 0:
                 samples = denoised
                 continue
             next_batch = sigma_next.expand(samples.shape[0])
-            denoised_next = denoiser(euler, next_batch, repeated_condition)
+            denoised_next = denoiser(euler, next_batch, repeated_condition, repeated_time_features)
             next_derivative = (euler - denoised_next) / sigma_next
             samples = samples + (sigma_next - sigma) * 0.5 * (derivative + next_derivative)
         member_outputs.append(samples.reshape(chunk_members, batch, *samples.shape[1:]))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import calendar
 import contextlib
 import gc
 import math
@@ -27,6 +28,14 @@ GRID_CONVENTION = {
     "time_order": "chronological",
     "units": {"longitude": "degrees_east", "latitude": "degrees_north"},
 }
+
+TIME_FEATURE_VERSION = "periodic-sin-cos-v1"
+TIME_FEATURE_ORDER = [
+    "sin_time_of_day",
+    "cos_time_of_day",
+    "sin_day_position",
+    "cos_day_position",
+]
 
 # Static coordinates can differ from HR coordinates by a few float32 ULPs after
 # source processing. This tolerance is far smaller than the actual grid spacing.
@@ -159,13 +168,41 @@ class _WorkerFiles:
 
 
 def _datetime64(value: Any) -> np.datetime64:
-    return np.datetime64(value, "h")
+    return np.datetime64(value, "s")
 
 
 def _iso(value: np.datetime64 | datetime | None) -> str | None:
     if value is None:
         return None
     return str(_datetime64(value))
+
+
+def periodic_time_features(timestamp: np.datetime64 | datetime) -> NDArray[np.float32]:
+    """Encode a timezone-naive target time as the four fixed periodic features."""
+
+    value = np.datetime64(timestamp, "us")
+    if np.isnat(value):
+        raise ValueError("Target timestamp cannot be NaT.")
+    day = value.astype("datetime64[D]")
+    date = day.astype(datetime)
+    seconds_since_midnight = (
+        float((value - day.astype("datetime64[us]")).astype("timedelta64[us]").astype(np.int64))
+        / 1_000_000.0
+    )
+    hours_since_midnight = seconds_since_midnight / 3600.0
+    days_in_year = 366 if calendar.isleap(date.year) else 365
+    day_position = (date.timetuple().tm_yday - 1 + hours_since_midnight / 24.0) / days_in_year
+    time_of_day_angle = 2.0 * math.pi * hours_since_midnight / 24.0
+    day_position_angle = 2.0 * math.pi * day_position
+    return np.asarray(
+        [
+            math.sin(time_of_day_angle),
+            math.cos(time_of_day_angle),
+            math.sin(day_position_angle),
+            math.cos(day_position_angle),
+        ],
+        dtype=np.float32,
+    )
 
 
 def _static_coordinate_indices(
@@ -409,7 +446,8 @@ class NetCDFCatalog:
         if raw.ndim != 1 or raw.size == 0:
             raise DataValidationError(f"{path} has an empty or non-vector time coordinate.")
         if np.issubdtype(raw.dtype, np.datetime64):
-            return raw.astype("datetime64[h]")
+            # Sub-hour precision is part of the required target-time encoding.
+            return raw.astype("datetime64[s]")
         if np.issubdtype(raw.dtype, np.number):
             units = str(dataset.time.attrs.get("units", ""))
             if units != "day as %Y%m%d.%f":
@@ -428,8 +466,8 @@ class NetCDFCatalog:
                 for value in day_numbers
             ]
             dates = np.asarray(date_strings).astype("datetime64[D]")
-            hour_offsets = np.rint((numeric - day_numbers) * 24.0).astype("timedelta64[h]")
-            return (dates + hour_offsets).astype("datetime64[h]")
+            second_offsets = np.rint((numeric - day_numbers) * 86_400.0).astype("timedelta64[s]")
+            return dates + second_offsets
         raise DataValidationError(
             f"{path} time coordinate dtype {raw.dtype} is unsupported; "
             "expected datetime64 or 'day as %Y%m%d.%f' numeric time."
@@ -691,8 +729,9 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
         return self._files
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        target_time = self.times[index]
         history, target, elevation, mask = self.catalog.load_sample_arrays(
-            self.times[index], self._worker_files()
+            target_time, self._worker_files()
         )
         log_elevation = np.sign(elevation) * np.log1p(np.abs(elevation))
         if self.statistics is None:
@@ -728,6 +767,7 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
             "raw_baseline": torch.from_numpy(
                 np.ascontiguousarray(history[-1].copy(), dtype=np.float32)
             ),
+            "time_features": torch.from_numpy(periodic_time_features(target_time)),
         }
 
     def __repr__(self) -> str:
@@ -829,6 +869,8 @@ def data_contract(config: ProjectConfig) -> dict[str, Any]:
         "history_hours": config.data.history_hours,
         "model_channels": CHANNEL_ORDER,
         "grid_convention": GRID_CONVENTION,
+        "time_feature_version": TIME_FEATURE_VERSION,
+        "time_feature_order": list(TIME_FEATURE_ORDER),
     }
 
 

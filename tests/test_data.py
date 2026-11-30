@@ -11,9 +11,13 @@ from conftest import create_synthetic_data
 
 from uvdownscaler.config import ProjectConfig
 from uvdownscaler.data import (
+    TIME_FEATURE_ORDER,
+    TIME_FEATURE_VERSION,
     NetCDFCatalog,
     UVDownscalerDataset,
     compute_training_statistics,
+    data_contract,
+    periodic_time_features,
 )
 from uvdownscaler.errors import DataValidationError, MissingDataError
 from uvdownscaler.training import unnormalize_wind
@@ -36,6 +40,11 @@ def test_dataset_channels_and_normalization(project_config: ProjectConfig) -> No
     assert sample["terrain"].shape == (1, 9, 15)
     assert sample["mask"].shape == (1, 9, 15)
     assert sample["target"].shape == (2, 9, 15)
+    assert sample["time_features"].shape == (4,)
+    assert sample["time_features"].dtype == torch.float32
+    np.testing.assert_array_equal(
+        sample["time_features"].numpy(), periodic_time_features(catalog.times_for_split("train")[0])
+    )
     assert torch.all((sample["mask"] == 0.0) | (sample["mask"] == 1.0))
     assert np.allclose(sample["baseline"].numpy(), sample["wind"][2].numpy())
     restored = unnormalize_wind(sample["target"].unsqueeze(0), statistics)
@@ -53,7 +62,59 @@ def test_dataloader_batches_fixed_channel_contract(project_config: ProjectConfig
     batch = next(iter(DataLoader(dataset, batch_size=2)))
     assert batch["wind"].shape == (2, 3, 2, 9, 15)
     assert batch["target"].shape == (2, 2, 9, 15)
+    assert batch["time_features"].shape == (2, 4)
+    assert batch["time_features"].dtype == torch.float32
     assert torch.equal(batch["baseline"], batch["wind"][:, 2])
+
+
+def test_periodic_time_features_known_values_and_calendar_length(
+    project_config: ProjectConfig,
+) -> None:
+    timestamp = np.datetime64("2024-12-31T12:30:15.500000")
+    hours = 12.0 + 30.0 / 60.0 + 15.5 / 3600.0
+    time_angle = 2.0 * math.pi * hours / 24.0
+    day_position = (365.0 + hours / 24.0) / 366.0
+    expected = np.asarray(
+        [
+            math.sin(time_angle),
+            math.cos(time_angle),
+            math.sin(2.0 * math.pi * day_position),
+            math.cos(2.0 * math.pi * day_position),
+        ],
+        dtype=np.float32,
+    )
+    features = periodic_time_features(timestamp)
+    assert features.dtype == np.float32
+    np.testing.assert_allclose(features, expected, rtol=1e-6, atol=1e-6)
+
+    leap_end = periodic_time_features(np.datetime64("2024-12-31T00:00:00"))
+    regular_end = periodic_time_features(np.datetime64("2023-12-31T00:00:00"))
+    np.testing.assert_allclose(leap_end[2], math.sin(2.0 * math.pi * 365.0 / 366.0), atol=1e-6)
+    np.testing.assert_allclose(regular_end[2], math.sin(2.0 * math.pi * 364.0 / 365.0), atol=1e-6)
+    np.testing.assert_allclose(periodic_time_features(np.datetime64("2024-01-01"))[2:], [0.0, 1.0])
+    contract = data_contract(project_config)
+    assert contract["time_feature_version"] == TIME_FEATURE_VERSION
+    assert contract["time_feature_order"] == TIME_FEATURE_ORDER
+
+
+def test_data_contract_isolates_time_feature_order(project_config: ProjectConfig) -> None:
+    contract = data_contract(project_config)
+    contract["time_feature_order"].reverse()
+    assert TIME_FEATURE_ORDER == [
+        "sin_time_of_day",
+        "cos_time_of_day",
+        "sin_day_position",
+        "cos_day_position",
+    ]
+    assert data_contract(project_config)["time_feature_order"] == TIME_FEATURE_ORDER
+
+
+def test_catalog_preserves_subhour_target_time(project_config: ProjectConfig) -> None:
+    catalog = NetCDFCatalog(project_config)
+    timestamp = np.datetime64("2024-01-01T02:30:15")
+    dataset = xr.Dataset(coords={"time": [timestamp]})
+    normalized = catalog._normalize_time_coordinate(dataset, Path("in-memory.nc"))
+    assert normalized[0] == timestamp
 
 
 def test_training_statistics_ignore_validation_targets(tmp_path: Path) -> None:

@@ -59,7 +59,14 @@ class WindInference:
         self.payload = payload
         self.device = device
         expected_contract = data_contract(config)
-        for key in ("low_res_variables", "high_res_variables", "history_hours", "model_channels"):
+        for key in (
+            "low_res_variables",
+            "high_res_variables",
+            "history_hours",
+            "model_channels",
+            "time_feature_version",
+            "time_feature_order",
+        ):
             if payload["data_contract"].get(key) != expected_contract[key]:
                 raise ConfigurationError(
                     f"Checkpoint data contract field {key!r} is incompatible with configuration."
@@ -128,6 +135,7 @@ class WindInference:
             sigma_max=self.sigma_max,
             rho=self.rho,
             seed=self.seed if seed is None else seed,
+            time_features=moved["time_features"],
             member_chunk_size=self.member_chunk_size,
         )
         residual_means = centered_members.new_tensor(

@@ -8,12 +8,18 @@ from typing import Any, Literal
 import torch
 
 from uvdownscaler.config import ModelConfig, ProjectConfig
-from uvdownscaler.data import ResidualStatistics, TrainingStatistics, data_contract
+from uvdownscaler.data import (
+    TIME_FEATURE_ORDER,
+    TIME_FEATURE_VERSION,
+    ResidualStatistics,
+    TrainingStatistics,
+    data_contract,
+)
 from uvdownscaler.errors import CheckpointCompatibilityError
 from uvdownscaler.models.deterministic import DeterministicUNet
 from uvdownscaler.models.diffusion import EDMPrecond
 
-BUNDLE_SCHEMA_VERSION = 1
+BUNDLE_SCHEMA_VERSION = 2
 Stage = Literal["deterministic", "diffusion"]
 
 
@@ -45,6 +51,7 @@ def save_checkpoint_bundle(
             "base_channels": config.model.base_channels,
             "depth": config.model.depth,
             "dropout": config.model.dropout,
+            "time_embedding_dim": config.model.time_embedding_dim,
         },
         "config": serialized_config,
         "training_statistics": statistics.to_dict(),
@@ -94,11 +101,24 @@ def load_checkpoint_payload(path: str | Path) -> dict[str, Any]:
             f"Checkpoint {source} is missing required fields: {', '.join(missing)}."
         )
     if payload["schema_version"] != BUNDLE_SCHEMA_VERSION:
+        detail = ""
+        if payload["schema_version"] == 1:
+            detail = " Schema 1 predates required time FiLM conditioning; retrain the checkpoint."
         raise CheckpointCompatibilityError(
             f"Unsupported checkpoint schema {payload['schema_version']}; "
-            f"expected {BUNDLE_SCHEMA_VERSION}."
+            f"expected {BUNDLE_SCHEMA_VERSION}.{detail}"
         )
+    _validate_time_contract(payload["data_contract"], source)
     return payload
+
+
+def _validate_time_contract(contract: Any, source: Path) -> None:
+    if not isinstance(contract, dict):
+        raise CheckpointCompatibilityError(f"Checkpoint {source} has an invalid data contract.")
+    if contract.get("time_feature_version") != TIME_FEATURE_VERSION:
+        raise CheckpointCompatibilityError("Checkpoint time-feature encoding is incompatible.")
+    if contract.get("time_feature_order") != TIME_FEATURE_ORDER:
+        raise CheckpointCompatibilityError("Checkpoint time-feature order is incompatible.")
 
 
 def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> torch.nn.Module:
@@ -108,8 +128,21 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
         raise CheckpointCompatibilityError(
             f"Checkpoint stage is {payload['stage']!r}, but {expected_stage!r} was requested."
         )
-    model_config = ModelConfig(**payload["model_config"])
+    if (
+        not isinstance(payload["model_config"], dict)
+        or "time_embedding_dim" not in payload["model_config"]
+    ):
+        raise CheckpointCompatibilityError(
+            "Checkpoint model configuration is missing time_embedding_dim."
+        )
+    try:
+        model_config = ModelConfig(**payload["model_config"])
+    except TypeError as exc:
+        raise CheckpointCompatibilityError(
+            f"Checkpoint model configuration is incompatible: {exc}"
+        ) from exc
     contract = payload["data_contract"]
+    _validate_time_contract(contract, Path("<payload>"))
     expected_channels = [
         "u_t-2",
         "v_t-2",
@@ -140,6 +173,7 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
             base_channels=model_config.base_channels,
             depth=model_config.depth,
             dropout=model_config.dropout,
+            time_embedding_dim=model_config.time_embedding_dim,
         )
     try:
         model.load_state_dict(payload["model_state_dict"], strict=True)

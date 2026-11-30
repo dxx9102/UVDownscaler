@@ -9,6 +9,7 @@ import xarray as xr
 from torch.utils.data import DataLoader
 
 from uvdownscaler.checkpoint import (
+    BUNDLE_SCHEMA_VERSION,
     load_checkpoint_bundle,
     load_checkpoint_payload,
     save_checkpoint_bundle,
@@ -51,17 +52,75 @@ def test_checkpoint_roundtrip_and_stage_mismatch(
     loaded, loaded_stats, payload = load_checkpoint_bundle(path, "deterministic")
     assert isinstance(loaded, DeterministicUNet)
     assert loaded_stats.to_dict() == stats.to_dict()
+    assert payload["schema_version"] == BUNDLE_SCHEMA_VERSION == 2
     assert payload["config"]["data"]["root"] == "${UVDOWNSCALER_DATA_ROOT}"
+    assert payload["model_config"]["time_embedding_dim"] == project_config.model.time_embedding_dim
+    assert payload["data_contract"]["time_feature_version"] == "periodic-sin-cos-v1"
+    assert payload["data_contract"]["time_feature_order"] == [
+        "sin_time_of_day",
+        "cos_time_of_day",
+        "sin_day_position",
+        "cos_day_position",
+    ]
     for left, right in zip(model.state_dict().values(), loaded.state_dict().values(), strict=True):
         assert torch.equal(left, right)
     with pytest.raises(CheckpointCompatibilityError, match="stage"):
         load_checkpoint_bundle(path, "diffusion")
+    payload = load_checkpoint_payload(path)
+    payload["schema_version"] = 1
+    old_schema = tmp_path / "old-schema.ckpt"
+    torch.save(payload, old_schema)
+    with pytest.raises(CheckpointCompatibilityError, match="predates required time FiLM"):
+        load_checkpoint_payload(old_schema)
+
+    payload = load_checkpoint_payload(path)
+    payload["data_contract"]["time_feature_order"].reverse()
+    contract_mismatch = tmp_path / "contract-mismatch.ckpt"
+    torch.save(payload, contract_mismatch)
+    with pytest.raises(CheckpointCompatibilityError, match="time-feature order"):
+        load_checkpoint_payload(contract_mismatch)
+
+    payload = load_checkpoint_payload(path)
+    del payload["model_config"]["time_embedding_dim"]
+    missing_time_dim = tmp_path / "missing-time-dim.ckpt"
+    torch.save(payload, missing_time_dim)
+    with pytest.raises(CheckpointCompatibilityError, match="time_embedding_dim"):
+        load_checkpoint_bundle(missing_time_dim, "deterministic")
+
     payload = load_checkpoint_payload(path)
     payload["schema_version"] = 999
     corrupt = tmp_path / "corrupt.ckpt"
     torch.save(payload, corrupt)
     with pytest.raises(CheckpointCompatibilityError, match="schema"):
         load_checkpoint_payload(corrupt)
+
+
+def test_nondefault_time_embedding_dimension_checkpoint_roundtrip(
+    project_config: ProjectConfig, tmp_path: Path
+) -> None:
+    project_config.model.time_embedding_dim = 5
+    catalog = NetCDFCatalog(project_config)
+    stats = compute_training_statistics(catalog)
+    model = DeterministicUNet(base_channels=4, depth=2, time_embedding_dim=5)
+    checkpoint = save_checkpoint_bundle(
+        tmp_path / "time-dimension.ckpt",
+        stage="deterministic",
+        model=model,
+        config=project_config,
+        statistics=stats,
+        latitude=catalog.high_lat,
+        longitude=catalog.high_lon,
+    )
+
+    loaded, _, payload = load_checkpoint_bundle(checkpoint, "deterministic")
+    assert isinstance(loaded, DeterministicUNet)
+    assert payload["model_config"]["time_embedding_dim"] == 5
+    assert isinstance(loaded.backbone.time_mlp[0], torch.nn.Linear)
+    assert loaded.backbone.time_mlp[0].out_features == 5
+    assert isinstance(loaded.backbone.time_mlp[2], torch.nn.Linear)
+    assert loaded.backbone.time_mlp[2].in_features == 5
+    for left, right in zip(model.state_dict().values(), loaded.state_dict().values(), strict=True):
+        assert torch.equal(left, right)
 
 
 def test_deterministic_prediction_netcdf_fields(
@@ -89,8 +148,18 @@ def test_deterministic_prediction_netcdf_fields(
         limit=1,
     )
     with xr.open_dataset(output) as dataset:
-        assert {"u10", "v10", "wind_speed", "u10_std", "v10_std", "spread"} <= set(
-            dataset.data_vars
+        assert set(dataset.data_vars) == {
+            "u10",
+            "v10",
+            "wind_speed",
+            "u10_std",
+            "v10_std",
+            "spread",
+        }
+        assert dataset.u10.dims == ("time", "lat", "lon")
+        np.testing.assert_array_equal(
+            dataset.time.values,
+            np.asarray([catalog.times_for_split("test")[0]], dtype="datetime64[ns]"),
         )
         assert dataset.sizes["lat"] == 9 and dataset.sizes["lon"] == 15
         assert dataset.lat.values[0] > dataset.lat.values[-1]
@@ -128,6 +197,9 @@ def test_diffusion_prediction_member_fields(
         residual_statistics=ResidualStatistics(0.0, 0.0, 1.0),
         deterministic_model=deterministic,
     )
+    loaded_diffusion, _, diffusion_payload = load_checkpoint_bundle(checkpoint, "diffusion")
+    assert isinstance(loaded_diffusion, EDMPrecond)
+    assert diffusion_payload["model_config"]["time_embedding_dim"] == 8
     project_config.diffusion.ensemble_members = 2
     project_config.diffusion.seed = 7
     assert inference_loader_batch_size(project_config, "deterministic") == 2
@@ -147,11 +219,11 @@ def test_diffusion_prediction_member_fields(
         },
         project_config,
     )
-    dataset = UVDownscalerDataset(catalog, "val", stats)
+    uv_dataset = UVDownscalerDataset(catalog, "val", stats)
     batch = next(
         iter(
             DataLoader(
-                dataset,
+                uv_dataset,
                 batch_size=inference_loader_batch_size(project_config, "diffusion"),
                 shuffle=False,
             )
@@ -161,7 +233,7 @@ def test_diffusion_prediction_member_fields(
     deterministic_prediction = inference.deterministic_batch(batch)
     assert torch.equal(direct_mean, direct_members.mean(dim=0))
     assert not torch.allclose(direct_mean, deterministic_prediction)
-    close_worker_files(dataset)
+    close_worker_files(uv_dataset)
 
     seed_calls: list[int | None] = []
     original_diffusion_ensemble = WindInference.diffusion_ensemble

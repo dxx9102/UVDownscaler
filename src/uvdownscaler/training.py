@@ -133,6 +133,7 @@ class DeterministicLightningModule(L.LightningModule):
             base_channels=config.model.base_channels,
             depth=config.model.depth,
             dropout=config.model.dropout,
+            time_embedding_dim=config.model.time_embedding_dim,
         )
         self.save_hyperparameters(ignore=["statistics"])
 
@@ -142,7 +143,7 @@ class DeterministicLightningModule(L.LightningModule):
     def training_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
         del batch_index
         residual_target = batch["target"] - batch["baseline"]
-        residual_prediction = self.model(self._model_input(batch))
+        residual_prediction = self.model(self._model_input(batch), batch["time_features"])
         loss, land_loss, sea_loss = deterministic_loss(
             residual_prediction,
             residual_target,
@@ -157,7 +158,7 @@ class DeterministicLightningModule(L.LightningModule):
     def validation_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
         del batch_index
         residual_target = batch["target"] - batch["baseline"]
-        residual_prediction = self.model(self._model_input(batch))
+        residual_prediction = self.model(self._model_input(batch), batch["time_features"])
         loss, _, _ = deterministic_loss(
             residual_prediction,
             residual_target,
@@ -203,7 +204,7 @@ def deterministic_physical_prediction(
     """Return physical deterministic prediction and its normalized combined residual."""
 
     model_input = build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
-    residual = deterministic(model_input)
+    residual = deterministic(model_input, batch["time_features"])
     selected_normalized = _selected_residual(residual, batch["mask"])
     prediction_normalized = batch["baseline"] + selected_normalized
     return unnormalize_wind(prediction_normalized, statistics), selected_normalized
@@ -260,6 +261,7 @@ class DiffusionLightningModule(L.LightningModule):
             base_channels=config.model.base_channels,
             depth=config.model.depth,
             dropout=config.model.dropout,
+            time_embedding_dim=config.model.time_embedding_dim,
         )
         self.save_hyperparameters(ignore=["statistics", "deterministic", "residual_statistics"])
 
@@ -291,12 +293,19 @@ class DiffusionLightningModule(L.LightningModule):
             p_std=self.config.diffusion.p_std,
             device=target.device,
         )
-        loss = edm_training_loss(self.denoiser, target, sigmas, condition, validity)
+        loss = edm_training_loss(
+            self.denoiser,
+            target,
+            sigmas,
+            condition,
+            batch["time_features"],
+            validity,
+        )
         gradient_weight = self.config.diffusion.gradient_loss_weight
         if gradient_weight > 0:
             sigma_view = sigmas.view(-1, 1, 1, 1)
             noisy = target + torch.randn_like(target) * sigma_view
-            prediction = self.denoiser(noisy, sigmas, condition)
+            prediction = self.denoiser(noisy, sigmas, condition, batch["time_features"])
             gradient_loss = (
                 (prediction[..., :, 1:] - prediction[..., :, :-1])
                 - (target[..., :, 1:] - target[..., :, :-1])
@@ -317,7 +326,14 @@ class DiffusionLightningModule(L.LightningModule):
             p_std=self.config.diffusion.p_std,
             device=target.device,
         )
-        loss = edm_training_loss(self.denoiser, target, sigmas, condition, validity)
+        loss = edm_training_loss(
+            self.denoiser,
+            target,
+            sigmas,
+            condition,
+            batch["time_features"],
+            validity,
+        )
         self.log(
             "val_loss",
             loss,

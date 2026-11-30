@@ -35,6 +35,13 @@ def test_diffusion_batch_defaults_and_validation(project_config: ProjectConfig) 
         validate_config(project_config)
 
 
+def test_time_embedding_dimension_default_and_validation(project_config: ProjectConfig) -> None:
+    assert project_config.model.time_embedding_dim == 8
+    project_config.model.time_embedding_dim = 0
+    with pytest.raises(ConfigurationError, match="time_embedding_dim"):
+        validate_config(project_config)
+
+
 def test_wind_direction_speed_threshold_validation(project_config: ProjectConfig) -> None:
     assert project_config.evaluation.wind_direction_min_speed == 0.5
     project_config.evaluation.wind_direction_min_speed = 0.0

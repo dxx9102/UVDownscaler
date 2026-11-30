@@ -26,8 +26,17 @@ from uvdownscaler.training import (
 def test_unet_non_divisible_shapes_backward_and_hard_selection() -> None:
     model = DeterministicUNet(base_channels=4, depth=3)
     inputs = torch.randn(2, 8, 17, 19, requires_grad=True)
-    output = model(inputs)
+    time_features = torch.tensor([[0.0, 1.0, 0.0, 1.0], [0.5, 0.5, 0.25, 0.75]], requires_grad=True)
+    initial_output = model(inputs, time_features)
+    torch.testing.assert_close(initial_output, model(inputs, time_features.detach()))
+    torch.testing.assert_close(initial_output, model(inputs, time_features.detach().flip(0)))
+    with torch.no_grad():
+        for film_layer in model.backbone.film_layers:
+            film_layer.projection.weight.normal_(mean=0.0, std=0.02)
+    output = model(inputs, time_features)
+    other_time = model(inputs, time_features.detach().flip(0))
     assert output.shape == (2, 4, 17, 19)
+    assert not torch.allclose(output, other_time)
     mask = torch.zeros(2, 1, 17, 19)
     mask[:, :, :, 9:] = 1.0
     baseline = torch.zeros(2, 2, 17, 19)
@@ -42,6 +51,11 @@ def test_unet_non_divisible_shapes_backward_and_hard_selection() -> None:
     loss.backward()
     assert torch.isfinite(land_loss) and torch.isfinite(sea_loss)
     assert inputs.grad is not None and torch.isfinite(inputs.grad).all()
+    assert time_features.grad is not None and torch.isfinite(time_features.grad).all()
+    assert any(
+        parameter.grad is not None and parameter.grad.abs().sum() > 0
+        for parameter in model.backbone.time_mlp.parameters()
+    )
 
 
 def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
@@ -50,13 +64,18 @@ def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
     assert torch.isclose(sigmas[-2], torch.tensor(0.002))
     assert sigmas[-1] == 0
     model = EDMPrecond(sigma_data=1.5, base_channels=4, depth=1)
+    with torch.no_grad():
+        for film_layer in model.net.film_layers:
+            film_layer.projection.weight.normal_(mean=0.0, std=0.02)
     noisy = torch.randn(2, 2, 7, 9)
     condition = torch.randn(2, 10, 7, 9)
     sigma = torch.tensor([0.1, 2.0])
-    prediction = model(noisy, sigma, condition)
+    time_features = torch.tensor([[0.0, 1.0, 0.0, 1.0], [0.5, 0.5, 0.25, 0.75]], requires_grad=True)
+    prediction = model(noisy, sigma, condition, time_features)
     assert prediction.shape == noisy.shape
     assert torch.isfinite(prediction).all()
     prediction.square().mean().backward()
+    assert time_features.grad is not None and torch.isfinite(time_features.grad).all()
     first = sample_heun(
         model,
         condition,
@@ -66,6 +85,7 @@ def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
         sigma_max=2.0,
         rho=7.0,
         seed=42,
+        time_features=time_features.detach(),
     )
     second = sample_heun(
         model,
@@ -76,6 +96,7 @@ def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
         sigma_max=2.0,
         rho=7.0,
         seed=42,
+        time_features=time_features.detach(),
     )
     chunked = sample_heun(
         model,
@@ -86,6 +107,7 @@ def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
         sigma_max=2.0,
         rho=7.0,
         seed=42,
+        time_features=time_features.detach(),
         member_chunk_size=2,
     )
     next_batch = sample_heun(
@@ -97,11 +119,24 @@ def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
         sigma_max=2.0,
         rho=7.0,
         seed=43,
+        time_features=time_features.detach(),
+    )
+    other_times = sample_heun(
+        model,
+        condition,
+        members=3,
+        steps=3,
+        sigma_min=0.01,
+        sigma_max=2.0,
+        rho=7.0,
+        seed=42,
+        time_features=time_features.detach().flip(0),
     )
     assert first.shape == (3, 2, 2, 7, 9)
     assert torch.equal(first, second)
     torch.testing.assert_close(first, chunked, rtol=1e-5, atol=1e-6)
     assert not torch.allclose(first, next_batch)
+    assert not torch.allclose(first, other_times)
 
 
 def test_real_dataset_deterministic_and_diffusion_training_steps(

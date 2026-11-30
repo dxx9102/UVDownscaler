@@ -157,7 +157,7 @@ def predict_split(
     output_dataset = xr.Dataset(
         data_vars=data_vars,
         coords={
-            "time": np.asarray(selected_times, dtype="datetime64[h]"),
+            "time": np.asarray(selected_times, dtype="datetime64[ns]"),
             "lat": (
                 "lat",
                 catalog.high_lat,

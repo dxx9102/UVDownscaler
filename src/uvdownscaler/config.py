@@ -53,6 +53,7 @@ class ModelConfig:
     base_channels: int = 32
     depth: int = 4
     dropout: float = 0.0
+    time_embedding_dim: int = 8
 
 
 @dataclass(slots=True)
@@ -244,6 +245,8 @@ def validate_config(config: ProjectConfig) -> None:
         raise ConfigurationError("data.num_workers cannot be negative.")
     if config.model.base_channels < 4 or config.model.depth < 1:
         raise ConfigurationError("model.base_channels must be >= 4 and depth >= 1.")
+    if not isinstance(config.model.time_embedding_dim, int) or config.model.time_embedding_dim < 1:
+        raise ConfigurationError("model.time_embedding_dim must be positive.")
     if config.training.precision == "16-mixed" and config.training.accelerator == "cpu":
         raise ConfigurationError("16-mixed precision requires a GPU accelerator.")
     if config.diffusion.sigma_min <= 0 or config.diffusion.sigma_max <= 0:

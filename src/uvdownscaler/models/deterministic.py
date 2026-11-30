@@ -69,6 +69,20 @@ class UpBlock(nn.Module):
         return self.refine(torch.cat((upsampled, skip), dim=1))
 
 
+class TimeFiLM(nn.Module):
+    """Apply a channel-wise scale and shift predicted from a time embedding."""
+
+    def __init__(self, embedding_dim: int, channels: int) -> None:
+        super().__init__()
+        self.projection = nn.Linear(embedding_dim, 2 * channels)
+        nn.init.zeros_(self.projection.weight)
+        nn.init.zeros_(self.projection.bias)
+
+    def forward(self, inputs: Tensor, embedding: Tensor) -> Tensor:
+        scale, shift = self.projection(embedding).chunk(2, dim=1)
+        return inputs * (1.0 + scale[:, :, None, None]) + shift[:, :, None, None]
+
+
 class SharedUNetBackbone(nn.Module):
     """Reflection-padded U-Net shared by deterministic heads and diffusion denoising."""
 
@@ -80,13 +94,21 @@ class SharedUNetBackbone(nn.Module):
         base_channels: int = 32,
         depth: int = 4,
         dropout: float = 0.0,
+        time_embedding_dim: int = 8,
         pad_multiple: int | None = None,
     ) -> None:
         super().__init__()
         if base_channels < 4 or depth < 1:
             raise ValueError("base_channels must be at least 4 and depth at least 1.")
+        if not isinstance(time_embedding_dim, int) or time_embedding_dim < 1:
+            raise ValueError("time_embedding_dim must be positive.")
         self.pad_multiple = pad_multiple or 2**depth
         channels = [base_channels * 2 ** min(level, 3) for level in range(depth + 1)]
+        self.time_mlp = nn.Sequential(
+            nn.Linear(4, time_embedding_dim),
+            nn.SiLU(),
+            nn.Linear(time_embedding_dim, time_embedding_dim),
+        )
         self.stem = ConvBlock(in_channels, channels[0], dropout)
         self.down_blocks = nn.ModuleList(
             [DownBlock(channels[index], channels[index + 1], dropout) for index in range(depth)]
@@ -97,6 +119,10 @@ class SharedUNetBackbone(nn.Module):
                 UpBlock(channels[index + 1], channels[index], channels[index], dropout)
                 for index in reversed(range(depth))
             ]
+        )
+        film_channels = [channels[0], *channels[1:], channels[-1], *reversed(channels[:-1])]
+        self.film_layers = nn.ModuleList(
+            TimeFiLM(time_embedding_dim, channel_count) for channel_count in film_channels
         )
         self.output = nn.Conv2d(channels[0], out_channels, kernel_size=1)
 
@@ -109,21 +135,35 @@ class SharedUNetBackbone(nn.Module):
         right = pad_width - left
         return left, right, top, bottom
 
-    def forward(self, inputs: Tensor) -> Tensor:
+    def forward(self, inputs: Tensor, time_features: Tensor) -> Tensor:
         if inputs.ndim != 4:
             raise ValueError(f"U-Net inputs must be [B,C,H,W], found {tuple(inputs.shape)}.")
+        if (
+            time_features.ndim != 2
+            or time_features.shape != (inputs.shape[0], 4)
+            or not time_features.is_floating_point()
+        ):
+            raise ValueError(
+                "time_features must be a floating-point [B,4] tensor matching the input batch, "
+                f"found {tuple(time_features.shape)}."
+            )
         original_height, original_width = inputs.shape[-2:]
         left, right, top, bottom = self._padding(original_height, original_width)
         if left or right or top or bottom:
             inputs = F.pad(inputs, (left, right, top, bottom), mode="reflect")
-        features = [self.stem(inputs)]
+        time_embedding = self.time_mlp(time_features)
+        film_index = 0
+        features = [self.film_layers[film_index](self.stem(inputs), time_embedding)]
         current = features[0]
         for block in self.down_blocks:
-            current = block(current)
+            film_index += 1
+            current = self.film_layers[film_index](block(current), time_embedding)
             features.append(current)
-        current = self.bottleneck(current)
+        film_index += 1
+        current = self.film_layers[film_index](self.bottleneck(current), time_embedding)
         for block, skip in zip(self.up_blocks, reversed(features[:-1]), strict=True):
-            current = block(current, skip)
+            film_index += 1
+            current = self.film_layers[film_index](block(current, skip), time_embedding)
         result = self.output(current)
         return result[..., top : top + original_height, left : left + original_width]
 
@@ -140,6 +180,7 @@ class DeterministicUNet(nn.Module):
         base_channels: int = 32,
         depth: int = 4,
         dropout: float = 0.0,
+        time_embedding_dim: int = 8,
     ) -> None:
         super().__init__()
         self.backbone = SharedUNetBackbone(
@@ -148,14 +189,15 @@ class DeterministicUNet(nn.Module):
             base_channels=base_channels,
             depth=depth,
             dropout=dropout,
+            time_embedding_dim=time_embedding_dim,
         )
         self.land_head = nn.Conv2d(base_channels, 2, kernel_size=1)
         self.sea_head = nn.Conv2d(base_channels, 2, kernel_size=1)
 
-    def forward(self, inputs: Tensor) -> Tensor:
+    def forward(self, inputs: Tensor, time_features: Tensor) -> Tensor:
         """Return ``[land_u, land_v, sea_u, sea_v]`` normalized residuals."""
 
-        shared = self.backbone(inputs)
+        shared = self.backbone(inputs, time_features)
         return torch.cat((self.land_head(shared), self.sea_head(shared)), dim=1)
 
 
