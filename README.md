@@ -259,6 +259,29 @@ uvdownscaler train \
 
 ## 验证与指标
 
+确定性模型测试集评估可通过提交包装脚本运行。包装脚本要求显式提供便携 checkpoint，
+按时间戳创建独立目录，将 yhbatch 日志和 metrics JSON 放在该目录，并固定评估为
+`deterministic/test/cuda`。环境变量优先于项目根目录 `.env`：
+
+```bash
+scripts/submit_deterministic_evaluation_yhbatch.sh \
+  --checkpoint outputs/deterministic-20261202-120000/checkpoints/deterministic.ckpt \
+  --set evaluation.wind_direction_min_speed=1.0
+```
+
+`--config`、`--limit` 和任意合法的 `--set section.key=value` 会透传到评估 CLI。
+需要快速冒烟时可追加 `--limit 2`；完整测试集评估不要设置 `--limit`。
+`data.root` 不允许通过 `--data-root` 或 `--set` 覆盖，数据根目录只从显式
+`UVDOWNSCALER_DATA_ROOT` 或可信 `.env` 读取。
+其他选项不会透传（包括 argparse 风格缩写）；
+`--checkpoint`、`--output`、`--stage`、`--split` 和 `--device` 由脚本管理或固定。
+脚本只准备并提交 GPU 作业，不会在登录节点执行评估。提交命令格式为：
+
+```bash
+yhbatch -p a800x_595 -G 1 -o outputs/deterministic-evaluation-<timestamp>/logs/yhbatch.log \
+  scripts/evaluate_deterministic_yhbatch.sh --checkpoint <checkpoint> --output <metrics.json>
+```
+
 ```bash
 uvdownscaler evaluate \
   --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
