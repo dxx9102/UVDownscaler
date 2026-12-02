@@ -121,9 +121,10 @@ GPU 训练、评估、推理和 GPU 测试须通过 `yhbatch` 在 GPU 计算节�
 ```bash
 #!/usr/bin/env bash
 set -eo pipefail
-cd /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/UVDownscaler
+cd /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/UVDownscaler_main
 source /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/envs/uvdownscaler/bin/activate
 set -u
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export UVDOWNSCALER_DATA_ROOT=/path/to/uv10
 uvdownscaler train --config configs/default.yaml \
   --data-root "$UVDOWNSCALER_DATA_ROOT" --stage deterministic
@@ -142,7 +143,17 @@ yhbatch -p a800x_595 -G 1 -o "$PWD/logs/uvdownscaler-%j.log" job.sh
 
 ## 数据检查
 
-首先执行完整的数据结构、时间交集和缺测检查。该命令只读取 NetCDF，不生成训练缓存：
+训练前可通过独立批处理脚本完整检查数据并准备统计缓存。脚本只运行检查和统计命令，
+不会自动提交训练；环境变量优先于项目根目录中可信的 `.env`。默认报告写入新的
+`outputs/inspection/data-check-时间戳/inspect.json`，不会覆盖已有报告：
+
+可用 `--report PATH` 指定报告位置；已有文件会被拒绝。数据更新或需要强制重算统计时，
+使用 `--force`，该选项只传给 `prepare-statistics`。统计缓存始终遵循配置中的
+`data.statistics_file`（默认 `outputs/statistics/training_statistics.json`）。报告中的
+`missing` 计数需要人工复核；`inspect-data` 命令成功不代表数据无缺测或非有限值。确认
+报告和统计准备结果后，再单独提交训练。
+
+也可手动执行完整的数据结构、时间交集和缺测检查。该命令只读取 NetCDF，不生成训练缓存：
 
 ```bash
 uvdownscaler inspect-data \
@@ -153,6 +164,17 @@ uvdownscaler inspect-data \
 
 报告包含低/高分辨率网格、每个 split 的完整样本数、目标时间范围、源文件以及非有限
 值计数。若只需快速检查时间索引，可加 `--skip-missing`。
+
+完整检查和统计准备会产生数据读取开销，应在计算节点通过 `yhbatch` 运行，不要在登录节点
+直接执行。脚本不自动提交，可显式提交：
+
+```bash
+mkdir -p logs
+yhbatch -p a800x_595 -G 1 -o "$PWD/logs/data-check-%j.log" \
+  scripts/prepare_training_data_yhbatch.sh
+```
+
+强制重算时，在脚本路径后追加 `--force`。也可追加 `--report PATH` 指定报告位置。
 
 ## 阶段一：确定性训练
 
