@@ -20,8 +20,8 @@ UVDownscaler 是一个面向福建近海区域的深度学习风场降尺度项�
   低分辨率输入允许跨年查询，但目标不能跨 split。2024 年只使用高低分辨率时间交集。
 - 插值在目标坐标范围内部使用双线性方法，超出源网格的窄边条使用最近的边界值，
   不做外推。
-- 地形归一化前执行 `sign(h) * log1p(abs(h))`。风、地形统计量只从训练目标与静态
-  地形计算，并写入 checkpoint；验证、测试和预测不会重新拟合统计量。
+- 地形归一化前执行 `sign(h) * log1p(abs(h))`，仅陆地格点参与统计，海洋格点置零。
+  输入风、目标风和地形统计量只从训练数据计算并写入 checkpoint；验证、测试和预测不会重新拟合统计量。
 
 确定性 U-Net 与扩散 EDM 去噪网络共享带时间 FiLM 的 U-Net 骨干。`time_features`
 先经过 `Linear(4,D) -> SiLU -> Linear(D,D)` 编码，默认 `D=8`，由
@@ -32,32 +32,120 @@ UVDownscaler 是一个面向福建近海区域的深度学习风场降尺度项�
 数据文件不进入仓库。配置中使用 `${UVDOWNSCALER_DATA_ROOT}` 指向数据目录：
 
 ```bash
-export UVDOWNSCALER_DATA_ROOT=/path/to/uv10
+cp .env.example .env
+# 编辑 .env，将路径改为实际数据目录
 ```
 
-## Conda 环境
+提交包装脚本也会在项目根目录存在 `.env` 且环境变量未设置或为空时加载该文件；已导出的
+环境变量优先。可复制 `.env.example` 为 `.env` 后修改路径。`.env` 是 shell 代码而不是
+纯键值文件，只加载自己创建且可信的文件。提交包装脚本中的相对路径按提交命令的当前工作
+目录解释；直接运行训练包装脚本时，脚本会先切换到项目目录，因此相对路径按项目目录解释。
+建议始终配置绝对路径，尤其是提交到集群时。
+
+训练前先为当前训练年份和数据版本生成归一化统计缓存。低分辨率输入风场在原网格上
+按训练样本的三个历史时刻统计，目标风场使用高分辨率训练目标统计：
+
+```bash
+uvdownscaler prepare-statistics \
+  --config configs/default.yaml \
+  --data-root "$UVDOWNSCALER_DATA_ROOT"
+```
+
+统计文件默认写入 `outputs/statistics/training_statistics.json`，包含数据文件大小、修改时间、
+变量、年份和网格签名。训练发现缓存缺失或与当前数据不匹配时会直接报错；数据更新后使用
+`--force` 重新生成。评估和预测从 checkpoint 内嵌的统计量读取，不依赖主机上的缓存文件。
+归一化契约升级后，旧 schema 2 checkpoint 不再兼容，需要重新预计算统计并训练。
+
+训练数据读取默认启用 `data.cache_low_res=true`。每个 DataLoader worker 首次需要低分辨率
+风场时，会懒加载完整的 `u10/v10` 时间序列并保存在该 worker 进程内；单个 worker 若访问
+全部低分辨率文件，解码后的缓存约 `0.38 GiB`，默认 4 个 worker 合计约 `1.5 GiB`。
+高分辨率目标风场不会缓存。每个 worker 还会对 `elevation` 和 `land_sea_mask` 各做一次坐标
+对齐，并在该 worker 内复用对齐结果；两个静态场合计约 `0.688 MiB/worker`。
+如训练内存不足，可通过 `--set data.cache_low_res=false` 关闭低分辨率缓存并回退到逐时刻
+NetCDF 读取；静态场仍按 worker 缓存一次。
+
+训练阶段还会在 DataLoader 派生 worker 之前，于父进程预载 train 和 validation 所需的
+`u_10m/v_10m` 高分辨率目标文件。该缓存默认由 `data.cache_high_res=true` 开启，当前四训练年
+加一年验证数据预计占用约 `29.5 GiB`；Linux fork worker 通过 copy-on-write 共享数组，不会
+各自复制一份。缓存关闭、未命中或非 train/validation split 时仍走原 NetCDF 读取路径。如
+内存不足，可加 `--set data.cache_high_res=false` 禁用。
+
+训练日志默认每 `50` 步写入标量指标，进度条默认每 `50` 步刷新。可通过以下覆盖示例独立
+调整两者：
+
+```bash
+uvdownscaler train \
+  --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
+  --stage deterministic \
+  --set training.log_every_n_steps=20 \
+  --set training.progress_bar_refresh_rate=10
+```
+
+## Python 环境与集群作业
+
+确定性训练可由提交端包装脚本自动创建隔离的时间戳运行目录。脚本会把日志、checkpoint
+和便携确定性 checkpoint 固定到该目录，并拒绝通过 `--set` 覆盖这些路径；训练使用的
+统计缓存仍采用默认位置，不会复制或重新计算：
+
+```bash
+cp .env.example .env
+# 编辑 .env，将路径改为实际数据目录
+scripts/submit_deterministic_yhbatch.sh \
+  --set data.batch_size=4 \
+  --set deterministic.max_epochs=50
+```
+
+提交端只检查数据根目录并创建运行目录，不会在登录节点执行训练。提交前请先准备默认的
+`outputs/statistics/training_statistics.json` 统计缓存；脚本会显示运行目录和 `yhbatch`
+提交状态。不要传入 `training.log_dir`、`training.checkpoint_dir` 或
+`training.deterministic_checkpoint` 的 `--set` 覆盖项。
 
 项目固定使用 Python 3.11、PyTorch 2.3.1 CUDA 12.1 和 Lightning 2.3 系列。不要在
 `base`、系统 Python 或 `venv` 中运行本项目。
 
-```bash
-conda env create -f environment.yml
-conda run -n uvdownscaler python -c "import sys, torch; print(sys.executable, torch.__version__, torch.cuda.is_available())"
-conda run -n uvdownscaler python -m pip install -e '.[dev]'
-```
-
-如果环境已存在，使用：
+当前集群使用 conda-pack 导出的环境。在每个交互 shell 或批处理脚本中先激活，并确认
+解释器：
 
 ```bash
-conda env update -f environment.yml --prune
+source /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/envs/uvdownscaler/bin/activate
+python -c "import sys; print(sys.executable)"
 ```
+
+`environment.yml` 记录环境依赖；当前打包环境无需通过环境名使用 `conda run`。
+需要安装项目开发依赖时，在激活环境后执行 `python -m pip install -e '.[dev]'`。
+
+GPU 训练、评估、推理和 GPU 测试须通过 `yhbatch` 在 GPU 计算节点运行，默认由用户
+手动提交。作业不继承提交时的工作目录，脚本须显式切换到项目目录并激活环境。例如，
+将以下内容保存为 `job.sh`，并把数据路径和命令替换为实际任务：
+
+```bash
+#!/usr/bin/env bash
+set -eo pipefail
+cd /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/UVDownscaler
+source /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/envs/uvdownscaler/bin/activate
+set -u
+export UVDOWNSCALER_DATA_ROOT=/path/to/uv10
+uvdownscaler train --config configs/default.yaml \
+  --data-root "$UVDOWNSCALER_DATA_ROOT" --stage deterministic
+```
+
+先激活环境再启用 `set -u`，以免激活脚本引用未设置的变量时报错。除非任务另有资源
+要求，按集群默认约定申请 `a800x_595` 分区的一张 GPU，并明确指定日志路径：
+
+```bash
+mkdir -p logs
+yhbatch -p a800x_595 -G 1 -o "$PWD/logs/uvdownscaler-%j.log" job.sh
+```
+
+提交后检查指定日志；资源和日志路径可按任务调整。以下 GPU 命令应放入批处理脚本，
+不要在登录节点直接执行。GPU/CUDA 可用性应在分配到 GPU 的作业内检查。
 
 ## 数据检查
 
 首先执行完整的数据结构、时间交集和缺测检查。该命令只读取 NetCDF，不生成训练缓存：
 
 ```bash
-conda run -n uvdownscaler uvdownscaler inspect-data \
+uvdownscaler inspect-data \
   --config configs/default.yaml \
   --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --output outputs/inspection.json
@@ -72,7 +160,7 @@ conda run -n uvdownscaler uvdownscaler inspect-data \
 双卡 DDP。显式请求 GPU 但 CUDA 不可用时程序直接报错，不会静默退化到 CPU。
 
 ```bash
-conda run -n uvdownscaler uvdownscaler train \
+uvdownscaler train \
   --config configs/default.yaml \
   --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --stage deterministic
@@ -102,7 +190,7 @@ conda run -n uvdownscaler uvdownscaler train \
 启用作为初始对照：
 
 ```bash
-conda run -n uvdownscaler uvdownscaler train \
+uvdownscaler train \
   --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --stage deterministic \
   --set deterministic.direction_loss_weight=0.05 \
@@ -118,7 +206,7 @@ conda run -n uvdownscaler uvdownscaler train \
 epoch checkpoint 可用于断点恢复：
 
 ```bash
-conda run -n uvdownscaler uvdownscaler train \
+uvdownscaler train \
   --config configs/default.yaml --stage deterministic \
   --resume outputs/checkpoints/deterministic/deterministic-best-epoch=003-val_loss=0.12345.ckpt
 ```
@@ -135,7 +223,7 @@ GPU 上计算 `truth - deterministic_prediction` 的均值与 EDM `sigma_data`�
 完成前向、反向验证。
 
 ```bash
-conda run -n uvdownscaler uvdownscaler train \
+uvdownscaler train \
   --config configs/default.yaml \
   --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --stage diffusion
@@ -147,12 +235,12 @@ conda run -n uvdownscaler uvdownscaler train \
 ## 验证与指标
 
 ```bash
-conda run -n uvdownscaler uvdownscaler evaluate \
+uvdownscaler evaluate \
   --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --stage deterministic --checkpoint outputs/checkpoints/deterministic.ckpt \
   --split val --device cuda --output outputs/metrics/deterministic_val.json
 
-conda run -n uvdownscaler uvdownscaler evaluate \
+uvdownscaler evaluate \
   --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --stage diffusion --checkpoint outputs/checkpoints/diffusion.ckpt \
   --split test --device cuda --output outputs/metrics/diffusion_test.json
@@ -175,7 +263,7 @@ spread、spread-skill ratio 和 spread-skill correlation。评估默认使用配
 ## 集合推理
 
 ```bash
-conda run -n uvdownscaler uvdownscaler predict \
+uvdownscaler predict \
   --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --stage diffusion --checkpoint outputs/checkpoints/diffusion.ckpt \
   --split test --device cuda --save-members \
@@ -200,7 +288,7 @@ conda run -n uvdownscaler uvdownscaler predict \
 YAML 值可用 `--set section.key=value` 覆盖，也支持双卡 DDP：
 
 ```bash
-conda run -n uvdownscaler uvdownscaler train \
+uvdownscaler train \
   --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --stage deterministic --set data.batch_size=4 --set training.devices=2
 ```
@@ -214,17 +302,19 @@ conda run -n uvdownscaler uvdownscaler train \
 ## 开发检查
 
 ```bash
-conda run -n uvdownscaler python -m pytest
-conda run -n uvdownscaler python -m ruff check .
-conda run -n uvdownscaler python -m ruff format --check .
-conda run -n uvdownscaler python -m mypy src
+python -m pytest
+python -m ruff check .
+python -m ruff format --check .
+python -m mypy src
 ```
 
 ## 已知限制
 
-- 在线 NetCDF 随机读取避免了大数据缓存，但每个 worker 会持有若干文件句柄；磁盘
-  随机 I/O 是训练吞吐的主要风险。
-- 当前统计量风场按全网格计算，不对海陆分别归一化；损失保持海陆头等权。
+- 低分辨率输入默认按 worker 全量缓存以避免重复随机读取；关闭 `data.cache_low_res` 后
+  在线 NetCDF 逐时刻读取会增加磁盘随机 I/O。
+- 高分辨率训练和验证目标默认在训练父进程预载并由 fork worker 共享；关闭
+  `data.cache_high_res` 会保留原 NetCDF 随机读取路径，但可能重新受 HR I/O 限制。
+- 当前风场输入和目标分别使用各自的训练统计量；地形统计仅使用陆地格点，损失仍保持海陆头等权。
 - 扩散 CRPS 和 spread-skill 基于有限集合成员估计，16 成员适合业务验证但不等于
   无限集合真值。
 - 本项目只定义工程验收。正式精度仍需要在独立业务数据、阈值和推理配置上另行确认；
