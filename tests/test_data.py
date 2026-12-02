@@ -140,6 +140,27 @@ def test_high_res_cache_preserves_dataset_outputs(project_config: ProjectConfig)
         assert torch.equal(enabled_sample[key], disabled_sample[key]), key
 
 
+def test_test_split_cache_can_be_preloaded_after_limit(project_config: ProjectConfig) -> None:
+    catalog = NetCDFCatalog(project_config)
+    dataset = UVDownscalerDataset(catalog, "test")
+    dataset.times = dataset.times[:1]
+    catalog.ensure_high_res_cached(dataset.times)
+
+    assert {path.name for path, _ in catalog._high_res_cache} == {"uv10_2024_clipped_HR.nc"}
+    for variable in project_config.data.high_res_variables:
+        path, _ = catalog.high_time_locations[dataset.times[0]]
+        assert catalog._high_res_cache[(path, variable)].shape[0] == 2
+    assert dataset[0]["raw_target"].shape == (2, *catalog.shape)
+
+
+def test_test_split_cache_disabled_keeps_lazy_path(project_config: ProjectConfig) -> None:
+    project_config.data.cache_high_res = False
+    catalog = NetCDFCatalog(project_config)
+    dataset = UVDownscalerDataset(catalog, "test")
+    catalog.ensure_high_res_cached(dataset.times[:1])
+    assert catalog._high_res_cache == {}
+
+
 def test_high_res_parent_cache_hit_does_not_open_worker_dataset(
     project_config: ProjectConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

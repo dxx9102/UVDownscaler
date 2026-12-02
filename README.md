@@ -59,7 +59,9 @@ uvdownscaler prepare-statistics \
 训练数据读取默认启用 `data.cache_low_res=true`。每个 DataLoader worker 首次需要低分辨率
 风场时，会懒加载完整的 `u10/v10` 时间序列并保存在该 worker 进程内；单个 worker 若访问
 全部低分辨率文件，解码后的缓存约 `0.38 GiB`，默认 4 个 worker 合计约 `1.5 GiB`。
-高分辨率目标风场不会缓存。每个 worker 还会对 `elevation` 和 `land_sea_mask` 各做一次坐标
+高分辨率目标风场在训练和验证父进程预载；测试集评估在 `--limit` 裁剪后也会预载涉及的文件，
+并输出一次缓存大小提示。缓存按文件粒度加载完整时间序列，因此 `--limit` 只减少涉及文件，
+不会减少所选文件内部的读取次数。每个 worker 还会对 `elevation` 和 `land_sea_mask` 各做一次坐标
 对齐，并在该 worker 内复用对齐结果；两个静态场合计约 `0.688 MiB/worker`。
 如训练内存不足，可通过 `--set data.cache_low_res=false` 关闭低分辨率缓存并回退到逐时刻
 NetCDF 读取；静态场仍按 worker 缓存一次。
@@ -67,8 +69,9 @@ NetCDF 读取；静态场仍按 worker 缓存一次。
 训练阶段还会在 DataLoader 派生 worker 之前，于父进程预载 train 和 validation 所需的
 `u_10m/v_10m` 高分辨率目标文件。该缓存默认由 `data.cache_high_res=true` 开启，当前四训练年
 加一年验证数据预计占用约 `29.5 GiB`；Linux fork worker 通过 copy-on-write 共享数组，不会
-各自复制一份。缓存关闭、未命中或非 train/validation split 时仍走原 NetCDF 读取路径。如
-内存不足，可加 `--set data.cache_high_res=false` 禁用。
+各自复制一份。测试集评估同样遵循该开关并在评估进程中预载所涉及文件；测试集预测流程保持按需读取。
+缓存关闭、未命中或其他流程仍走原 NetCDF 读取路径。如内存不足，可加
+`--set data.cache_high_res=false` 禁用。
 
 训练日志默认每 `50` 步写入标量指标，进度条默认每 `50` 步刷新。可通过以下覆盖示例独立
 调整两者：

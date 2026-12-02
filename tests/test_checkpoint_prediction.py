@@ -155,6 +155,11 @@ def test_deterministic_prediction_netcdf_fields(
         "uvdownscaler.data.load_statistics",
         lambda *args, **kwargs: pytest.fail("prediction attempted to load local statistics"),
     )
+    monkeypatch.setattr(
+        NetCDFCatalog,
+        "ensure_high_res_cached",
+        lambda *args, **kwargs: pytest.fail("prediction unexpectedly preloaded test targets"),
+    )
     output = predict_split(
         project_config,
         stage="deterministic",
@@ -182,6 +187,67 @@ def test_deterministic_prediction_netcdf_fields(
         assert dataset.lat.values[0] > dataset.lat.values[-1]
         assert np.all(dataset.u10_std.values == 0.0)
         assert dataset.attrs["Conventions"] == "CF-1.10"
+
+
+def test_test_evaluation_preloads_after_limit_and_logs_summary(
+    project_config: ProjectConfig, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    catalog = NetCDFCatalog(project_config)
+    stats = compute_training_statistics(catalog)
+    checkpoint = save_checkpoint_bundle(
+        tmp_path / "deterministic.ckpt",
+        stage="deterministic",
+        model=DeterministicUNet(base_channels=4, depth=2),
+        config=project_config,
+        statistics=stats,
+        latitude=catalog.high_lat,
+        longitude=catalog.high_lon,
+    )
+    calls: list[list[np.datetime64]] = []
+    original_ensure = NetCDFCatalog.ensure_high_res_cached
+    original_times_for_split = NetCDFCatalog.times_for_split
+
+    def record_ensure(self, times):
+        selected = list(times)
+        calls.append(selected)
+        return original_ensure(self, selected)
+
+    monkeypatch.setattr(NetCDFCatalog, "ensure_high_res_cached", record_ensure)
+    monkeypatch.setattr(
+        NetCDFCatalog,
+        "times_for_split",
+        lambda self, split: (
+            [*original_times_for_split(self, split), np.datetime64("2024-10-31T00:00", "h")]
+            if split == "test"
+            else original_times_for_split(self, split)
+        ),
+    )
+    caplog.set_level("WARNING", logger="uvdownscaler.data")
+    result = evaluate_split(
+        project_config,
+        stage="deterministic",
+        checkpoint=str(checkpoint),
+        split="test",
+        device_request="cpu",
+        limit=1,
+    )
+    assert result["samples"] == 1
+    assert len(calls) == 1
+    assert calls[0] == catalog.times_for_split("test")[:1]
+    assert "High-resolution target cache ready" in caplog.text
+
+    project_config.data.cache_high_res = False
+    calls.clear()
+    disabled_result = evaluate_split(
+        project_config,
+        stage="deterministic",
+        checkpoint=str(checkpoint),
+        split="test",
+        device_request="cpu",
+        limit=1,
+    )
+    assert calls == []
+    assert disabled_result["metrics"] == result["metrics"]
 
 
 def test_diffusion_batch_seed_sequence_is_stable() -> None:

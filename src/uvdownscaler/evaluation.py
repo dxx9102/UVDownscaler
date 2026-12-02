@@ -197,6 +197,10 @@ def evaluate_split(
     dataset = UVDownscalerDataset(catalog, split, inference.statistics)
     if limit is not None:
         dataset.times = dataset.times[:limit]
+    if split == "test" and config.data.cache_high_res:
+        # Apply the limit first so only files needed by this evaluation are preloaded.
+        catalog.ensure_high_res_cached(dataset.times)
+        catalog.log_high_res_cache_summary()
     loader = DataLoader(
         dataset,
         batch_size=inference_loader_batch_size(config, stage),
