@@ -59,6 +59,8 @@ training:
   diffusion_checkpoint: outputs/checkpoints/diffusion.ckpt
   resume: null
   seed: 20261130
+  log_every_n_steps: 50
+  progress_bar_refresh_rate: 50
 
 evaluation:
   wind_direction_min_speed: 0.5

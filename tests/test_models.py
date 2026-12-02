@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
+import lightning as L
 import pytest
 import torch
+from lightning.pytorch.callbacks import TQDMProgressBar
 from torch.nn import functional as F
+from torch.utils.data import DataLoader, TensorDataset
 
 import uvdownscaler.models.deterministic as deterministic_models
 from uvdownscaler.config import ProjectConfig
@@ -14,6 +18,7 @@ from uvdownscaler.data import (
     UVDownscalerDataset,
     compute_training_statistics,
 )
+from uvdownscaler.errors import DataValidationError
 from uvdownscaler.models.deterministic import (
     DeterministicUNet,
     compose_deterministic,
@@ -28,8 +33,24 @@ from uvdownscaler.training import (
     DeterministicLightningModule,
     DiffusionLightningModule,
     UVDataModule,
+    _make_trainer,
+    _optimizer_and_scheduler,
     residual_computation_device,
+    train_stage,
 )
+
+
+def test_trainer_uses_configured_logging_intervals(project_config: ProjectConfig) -> None:
+    project_config.training.log_every_n_steps = 13
+    project_config.training.progress_bar_refresh_rate = 7
+    trainer = _make_trainer(project_config, "deterministic")
+
+    assert trainer.log_every_n_steps == 13
+    progress_callbacks = [
+        callback for callback in trainer.callbacks if isinstance(callback, TQDMProgressBar)
+    ]
+    assert len(progress_callbacks) == 1
+    assert progress_callbacks[0].refresh_rate == 7
 
 
 def _wind_vectors(angles_degrees: list[float], speeds: list[float]) -> torch.Tensor:
@@ -372,6 +393,93 @@ def test_real_dataset_deterministic_and_diffusion_training_steps(
     assert all(parameter.grad is None for parameter in diffusion_module.deterministic.parameters())
 
 
+def test_training_stage_optimizer_configuration_runs_with_lightning(
+    project_config: ProjectConfig,
+) -> None:
+    """Both stage hooks use Lightning's dict optimizer contract and train on CPU."""
+
+    project_config.deterministic.max_epochs = 2
+    project_config.diffusion.max_epochs = 2
+    catalog = NetCDFCatalog(project_config)
+    statistics = compute_training_statistics(catalog)
+    deterministic = DeterministicLightningModule(project_config, statistics)
+    diffusion = DiffusionLightningModule(
+        project_config,
+        statistics,
+        DeterministicUNet(base_channels=4, depth=2),
+        ResidualStatistics(0.0, 0.0, 1.0),
+    )
+
+    for module, learning_rate, weight_decay, max_epochs in (
+        (
+            deterministic,
+            project_config.deterministic.learning_rate,
+            project_config.deterministic.weight_decay,
+            project_config.deterministic.max_epochs,
+        ),
+        (
+            diffusion,
+            project_config.diffusion.learning_rate,
+            project_config.diffusion.weight_decay,
+            project_config.diffusion.max_epochs,
+        ),
+    ):
+        configured = module.configure_optimizers()
+        assert set(configured) == {"optimizer", "lr_scheduler"}
+        assert isinstance(configured["optimizer"], torch.optim.AdamW)
+        assert configured["optimizer"].defaults["lr"] == learning_rate
+        assert configured["optimizer"].defaults["weight_decay"] == weight_decay
+        scheduler_config = configured["lr_scheduler"]
+        assert scheduler_config["interval"] == "epoch"
+        assert isinstance(scheduler_config["scheduler"], torch.optim.lr_scheduler.CosineAnnealingLR)
+        assert scheduler_config["scheduler"].T_max == max_epochs
+
+    class TinyStage(L.LightningModule):
+        def __init__(self, learning_rate: float, weight_decay: float, max_epochs: int) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(0.0))
+            self.learning_rate = learning_rate
+            self.weight_decay = weight_decay
+            self.max_epochs = max_epochs
+
+        def training_step(
+            self, batch: tuple[torch.Tensor, torch.Tensor], batch_index: int
+        ) -> torch.Tensor:
+            del batch_index
+            x, target = batch
+            return ((self.weight * x - target) ** 2).mean()
+
+        def configure_optimizers(self) -> dict[str, Any]:
+            return _optimizer_and_scheduler(
+                self, self.learning_rate, self.weight_decay, self.max_epochs
+            )
+
+    dataset = TensorDataset(torch.ones(2, 1), torch.ones(2, 1))
+    for stage in (
+        TinyStage(
+            project_config.deterministic.learning_rate,
+            project_config.deterministic.weight_decay,
+            project_config.deterministic.max_epochs,
+        ),
+        TinyStage(
+            project_config.diffusion.learning_rate,
+            project_config.diffusion.weight_decay,
+            project_config.diffusion.max_epochs,
+        ),
+    ):
+        trainer = L.Trainer(
+            accelerator="cpu",
+            devices=1,
+            max_epochs=stage.max_epochs,
+            limit_train_batches=1,
+            enable_checkpointing=False,
+            logger=False,
+            enable_model_summary=False,
+        )
+        trainer.fit(stage, DataLoader(dataset, batch_size=2))
+        assert trainer.current_epoch == stage.max_epochs
+
+
 def test_residual_statistics_device_follows_configuration(
     project_config: ProjectConfig, monkeypatch
 ) -> None:
@@ -385,6 +493,17 @@ def test_residual_statistics_device_follows_configuration(
     assert residual_computation_device(project_config) == torch.device("cuda:1")
     monkeypatch.delenv("LOCAL_RANK")
     assert residual_computation_device(project_config) == torch.device("cuda:0")
+
+
+def test_deterministic_training_requires_statistics_cache(
+    project_config: ProjectConfig, monkeypatch, tmp_path
+) -> None:
+    project_config.data.statistics_file = str(tmp_path / "missing-statistics.json")
+    monkeypatch.setattr(
+        "uvdownscaler.training._make_trainer", lambda *args: pytest.fail("trainer started")
+    )
+    with pytest.raises(DataValidationError, match="prepare-statistics"):
+        train_stage(project_config, "deterministic")
 
 
 def test_validation_metrics_synchronize_across_ranks(

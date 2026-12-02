@@ -48,6 +48,48 @@ def test_time_embedding_dimension_default_and_validation(project_config: Project
         validate_config(project_config)
 
 
+def test_statistics_configuration_validation(project_config: ProjectConfig) -> None:
+    project_config.data.stats_chunk_times = 0
+    with pytest.raises(ConfigurationError, match="stats_chunk_times"):
+        validate_config(project_config)
+    project_config.data.stats_chunk_times = 1
+    project_config.data.statistics_file = ""
+    with pytest.raises(ConfigurationError, match="statistics_file"):
+        validate_config(project_config)
+
+
+def test_low_res_cache_default_and_boolean_validation(project_config: ProjectConfig) -> None:
+    assert project_config.data.cache_low_res is True
+    for invalid_value in (0, 1, "true", None):
+        project_config.data.cache_low_res = invalid_value
+        with pytest.raises(ConfigurationError, match=r"cache_low_res.*boolean"):
+            validate_config(project_config)
+
+
+def test_high_res_cache_default_and_boolean_validation(project_config: ProjectConfig) -> None:
+    assert project_config.data.cache_high_res is True
+    for invalid_value in (0, 1, "true", None):
+        project_config.data.cache_high_res = invalid_value
+        with pytest.raises(ConfigurationError, match=r"cache_high_res.*boolean"):
+            validate_config(project_config)
+
+
+@pytest.mark.parametrize("field", ["log_every_n_steps", "progress_bar_refresh_rate"])
+@pytest.mark.parametrize("invalid_value", [True, False, 0, -1, 1.5, "50", None])
+def test_training_logging_intervals_require_positive_integers(
+    project_config: ProjectConfig, field: str, invalid_value: object
+) -> None:
+    setattr(project_config.training, field, invalid_value)
+    with pytest.raises(ConfigurationError, match=rf"training\.{field}.*positive integer"):
+        validate_config(project_config)
+
+
+def test_training_logging_interval_defaults() -> None:
+    config = ProjectConfig()
+    assert config.training.log_every_n_steps == 50
+    assert config.training.progress_bar_refresh_rate == 50
+
+
 def test_wind_direction_speed_threshold_validation(project_config: ProjectConfig) -> None:
     assert project_config.evaluation.wind_direction_min_speed == 0.5
     project_config.evaluation.wind_direction_min_speed = 0.0

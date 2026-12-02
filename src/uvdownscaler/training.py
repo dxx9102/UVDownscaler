@@ -9,7 +9,7 @@ from typing import Any, Literal, cast
 
 import lightning as L
 import torch
-from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint, TQDMProgressBar
 from lightning.pytorch.loggers import TensorBoardLogger
 from torch import Tensor
 from torch.utils.data import DataLoader
@@ -114,14 +114,17 @@ class UVDataModule(L.LightningDataModule):
 
 def _optimizer_and_scheduler(
     module: L.LightningModule, learning_rate: float, weight_decay: float, max_epochs: int
-) -> tuple[torch.optim.Optimizer, dict[str, Any]]:
+) -> dict[str, Any]:
     optimizer = torch.optim.AdamW(
         (parameter for parameter in module.parameters() if parameter.requires_grad),
         lr=learning_rate,
         weight_decay=weight_decay,
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max_epochs)
-    return optimizer, {"scheduler": scheduler, "interval": "epoch"}
+    return {
+        "optimizer": optimizer,
+        "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"},
+    }
 
 
 class DeterministicLightningModule(L.LightningModule):
@@ -455,6 +458,7 @@ def _make_trainer(config: ProjectConfig, stage: Literal["deterministic", "diffus
             save_top_k=1,
             save_last=True,
         ),
+        TQDMProgressBar(refresh_rate=config.training.progress_bar_refresh_rate),
     ]
     logger = TensorBoardLogger(config.training.log_dir, name=stage)
     return L.Trainer(
@@ -469,7 +473,7 @@ def _make_trainer(config: ProjectConfig, stage: Literal["deterministic", "diffus
         ),
         callbacks=callbacks,
         logger=logger,
-        log_every_n_steps=10,
+        log_every_n_steps=config.training.log_every_n_steps,
         deterministic=False,
     )
 

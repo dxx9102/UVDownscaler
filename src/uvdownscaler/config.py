@@ -109,6 +109,8 @@ class ExperimentConfig:
     diffusion_checkpoint: str = "outputs/checkpoints/diffusion.ckpt"
     resume: str | None = None
     seed: int = 20261130
+    log_every_n_steps: int = 50
+    progress_bar_refresh_rate: int = 50
 
 
 @dataclass(slots=True)
@@ -240,8 +242,24 @@ def validate_config(config: ProjectConfig) -> None:
         raise ConfigurationError(
             "data.history_hours must be 2 for the fixed three-time input contract."
         )
+    if not config.data.statistics_file:
+        raise ConfigurationError("data.statistics_file must not be empty.")
+    if (
+        isinstance(config.data.stats_chunk_times, bool)
+        or not isinstance(config.data.stats_chunk_times, int)
+        or config.data.stats_chunk_times <= 0
+    ):
+        raise ConfigurationError("data.stats_chunk_times must be a positive integer.")
     if config.data.batch_size < 1:
         raise ConfigurationError("data.batch_size must be positive.")
+    if not isinstance(config.data.cache_low_res, bool):
+        raise ConfigurationError("data.cache_low_res must be a boolean.")
+    if not isinstance(config.data.cache_high_res, bool):
+        raise ConfigurationError("data.cache_high_res must be a boolean.")
+    for name in ("log_every_n_steps", "progress_bar_refresh_rate"):
+        value = getattr(config.training, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ConfigurationError(f"training.{name} must be a positive integer.")
     if (
         not math.isfinite(config.deterministic.direction_loss_weight)
         or config.deterministic.direction_loss_weight < 0
