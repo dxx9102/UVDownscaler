@@ -7,46 +7,38 @@
 - 本项目使用 Python 开发，代码应优先保证正确性、可读性和可维护性，避免为了短期实现而引入不必要的复杂度。
 - 修改代码前先阅读现有实现、测试和配置，尊重已有的抽象、命名和目录约定。
 - 以最小必要改动解决问题，不顺手重构与当前任务无关的代码。
-- 不提交密钥、令牌、个人数据、绝对路径或本机专属配置。
+- 不提交密钥、令牌或个人数据；代码和运行配置中避免硬编码本机专属路径。
 - 新增依赖必须有明确用途，并同步更新项目的依赖声明和锁文件（若项目已有）。
 
-## 2. Python 环境：统一使用 Conda
+## 2. Python 环境与集群作业
 
 所有 Python 开发、运行、测试和静态检查都必须在 Conda 环境中完成。
 
-- 默认项目环境名为 `uvdownscaler`；若仓库已明确采用其他环境名，则沿用仓库约定。
+- 当前集群使用由 conda-pack 导出的环境，目录为
+  `/XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/envs/uvdownscaler`，每个交互 shell 和批处理脚本需先激活：
+
+  ```bash
+  source /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/envs/uvdownscaler/bin/activate
+  ```
+
 - 禁止使用系统 Python、Conda `base` 环境，或 `venv` / `.venv` 代替项目环境。
 - 禁止向 `base` 环境安装项目依赖。
-- 存在依赖声明时，优先通过 `environment.yml` 创建或更新环境：
-
-  ```bash
-  conda env create -f environment.yml
-  conda env update -f environment.yml --prune
-  ```
-
-- 交互式开发可使用：
-
-  ```bash
-  conda activate uvdownscaler
-  ```
-
-- 自动化命令、代理执行和非交互脚本优先使用 `conda run`，避免依赖当前 shell 是否已激活环境：
-
-  ```bash
-  conda run -n uvdownscaler python --version
-  conda run -n uvdownscaler python -m pytest
-  ```
+- `environment.yml` 是环境依赖声明；不要默认通过 `conda env create`、`conda env update --prune` 或 `conda run -n` 管理或调用当前打包环境。
+- 批处理脚本应在激活后执行 Python 命令；如果启用 `set -u`，先激活环境再启用，避免激活脚本引用未设置的变量时报错。
 
 - 执行任务前先确认实际使用的解释器和工作目录：
 
   ```bash
   pwd
-  conda env list
-  conda run -n uvdownscaler python -c "import sys; print(sys.executable)"
+  source /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/envs/uvdownscaler/bin/activate
+  python -c "import sys; print(sys.executable)"
   ```
 
 - 若环境不存在、依赖缺失或 GPU/CUDA 状态不确定，应明确报告实际情况并给出修复命令；不得静默回退到 `base`、系统 Python 或 CPU 替代路径。
 - Python 依赖优先在该 Conda 环境的解释器中安装；不要用错误解释器执行 `pip`。
+- GPU 训练、推理、评估和测试必须通过 `yhbatch` 提交到 GPU 计算节点，不能在登录节点直接运行。默认由用户手动提交，代理只准备脚本和提交命令；只有用户明确授权时才代为提交。
+- GPU 批处理脚本必须以 shebang 开头，并显式 `cd` 到本项目绝对路径；作业不继承提交时的工作目录。脚本须自行激活上述环境。
+- 除非任务另有资源要求，使用 `yhbatch -p a800x_595 -G 1 -o <日志路径> <脚本路径>` 申请一张 GPU 并指定日志；提交前确保日志目录存在。根据任务实际需要调整资源，提交后检查指定日志。
 
 ## 3. 代理分工：Luna 子代理编写代码，主代理负责审核
 
@@ -120,10 +112,11 @@
 常用命令示例（以项目实际配置为准）：
 
 ```bash
-conda run -n uvdownscaler python -m pytest
-conda run -n uvdownscaler python -m ruff check .
-conda run -n uvdownscaler python -m ruff format --check .
-conda run -n uvdownscaler python -m mypy .
+source /XYFS02/HDD_POOL/cmafj_klli/cmafj_klli_1/dx/envs/uvdownscaler/bin/activate
+python -m pytest
+python -m ruff check .
+python -m ruff format --check .
+python -m mypy .
 ```
 
 ## 6. 推荐工作流程
