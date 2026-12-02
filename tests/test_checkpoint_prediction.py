@@ -52,7 +52,7 @@ def test_checkpoint_roundtrip_and_stage_mismatch(
     loaded, loaded_stats, payload = load_checkpoint_bundle(path, "deterministic")
     assert isinstance(loaded, DeterministicUNet)
     assert loaded_stats.to_dict() == stats.to_dict()
-    assert payload["schema_version"] == BUNDLE_SCHEMA_VERSION == 2
+    assert payload["schema_version"] == BUNDLE_SCHEMA_VERSION == 3
     assert payload["config"]["data"]["root"] == "${UVDOWNSCALER_DATA_ROOT}"
     assert payload["model_config"]["time_embedding_dim"] == project_config.model.time_embedding_dim
     assert payload["data_contract"]["time_feature_version"] == "periodic-sin-cos-v1"
@@ -61,6 +61,12 @@ def test_checkpoint_roundtrip_and_stage_mismatch(
         "cos_time_of_day",
         "sin_day_position",
         "cos_day_position",
+    ]
+    assert payload["data_contract"]["normalization_version"] == "input-lowres-v1-land-terrain-v1"
+    assert payload["data_contract"]["terrain_normalization"] == "land_only_signed_log1p_sea_zero"
+    assert payload["data_contract"]["model_channels"][-2:] == [
+        "terrain_land_signed_log1p_normalized_sea_zero",
+        "land_sea_mask",
     ]
     for left, right in zip(model.state_dict().values(), loaded.state_dict().values(), strict=True):
         assert torch.equal(left, right)
@@ -72,6 +78,13 @@ def test_checkpoint_roundtrip_and_stage_mismatch(
     torch.save(payload, old_schema)
     with pytest.raises(CheckpointCompatibilityError, match="predates required time FiLM"):
         load_checkpoint_payload(old_schema)
+
+    payload = load_checkpoint_payload(path)
+    payload["schema_version"] = 2
+    old_normalization = tmp_path / "old-normalization.ckpt"
+    torch.save(payload, old_normalization)
+    with pytest.raises(CheckpointCompatibilityError, match="old normalization"):
+        load_checkpoint_payload(old_normalization)
 
     payload = load_checkpoint_payload(path)
     payload["data_contract"]["time_feature_order"].reverse()
@@ -124,7 +137,7 @@ def test_nondefault_time_embedding_dimension_checkpoint_roundtrip(
 
 
 def test_deterministic_prediction_netcdf_fields(
-    project_config: ProjectConfig, tmp_path: Path
+    project_config: ProjectConfig, tmp_path: Path, monkeypatch
 ) -> None:
     catalog = NetCDFCatalog(project_config)
     stats = compute_training_statistics(catalog)
@@ -137,6 +150,10 @@ def test_deterministic_prediction_netcdf_fields(
         statistics=stats,
         latitude=catalog.high_lat,
         longitude=catalog.high_lon,
+    )
+    monkeypatch.setattr(
+        "uvdownscaler.data.load_statistics",
+        lambda *args, **kwargs: pytest.fail("prediction attempted to load local statistics"),
     )
     output = predict_split(
         project_config,

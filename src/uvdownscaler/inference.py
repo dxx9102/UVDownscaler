@@ -66,6 +66,8 @@ class WindInference:
             "model_channels",
             "time_feature_version",
             "time_feature_order",
+            "normalization_version",
+            "terrain_normalization",
         ):
             if payload["data_contract"].get(key) != expected_contract[key]:
                 raise ConfigurationError(

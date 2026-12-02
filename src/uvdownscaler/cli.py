@@ -11,7 +11,12 @@ from typing import Any
 import yaml
 
 from uvdownscaler.config import load_config
-from uvdownscaler.data import NetCDFCatalog
+from uvdownscaler.data import (
+    NetCDFCatalog,
+    compute_training_statistics,
+    load_statistics,
+    save_statistics,
+)
 from uvdownscaler.errors import UVDownscalerError
 from uvdownscaler.evaluation import evaluate_split, write_metrics
 from uvdownscaler.prediction import predict_split
@@ -63,6 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inspect_parser.add_argument("--output", type=Path, help="Optional report JSON path")
 
+    statistics_parser = subparsers.add_parser(
+        "prepare-statistics", help="Compute and cache training normalization statistics"
+    )
+    _add_common_config(statistics_parser)
+    statistics_parser.add_argument("--force", action="store_true", help="Recompute existing cache")
+
     train_parser = subparsers.add_parser("train", help="Train deterministic or diffusion stage")
     _add_common_config(train_parser)
     train_parser.add_argument("--stage", choices=("deterministic", "diffusion"), required=True)
@@ -105,6 +116,16 @@ def main(argv: list[str] | None = None) -> int:
             if args.output:
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 args.output.write_text(rendered + "\n", encoding="utf-8")
+        elif args.command == "prepare-statistics":
+            catalog = NetCDFCatalog(config)
+            if not args.force:
+                cached = load_statistics(catalog, required=False)
+                if cached is not None:
+                    print(f"statistics: reused {config.data.statistics_file}")
+                    return 0
+            statistics = compute_training_statistics(catalog)
+            destination = save_statistics(catalog, statistics)
+            print(f"statistics: {destination}")
         elif args.command == "train":
             config.training.resume = args.resume
             checkpoint = train_stage(config, args.stage)

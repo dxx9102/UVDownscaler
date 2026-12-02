@@ -11,6 +11,9 @@ data:
   num_workers: 4
   pin_memory: true
   persistent_workers: true
+  cache_low_res: true
+  cache_high_res: true
+  statistics_file: outputs/statistics/training_statistics.json
 
 model:
   base_channels: 32

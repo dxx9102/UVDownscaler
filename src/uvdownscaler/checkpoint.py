@@ -9,6 +9,7 @@ import torch
 
 from uvdownscaler.config import ModelConfig, ProjectConfig
 from uvdownscaler.data import (
+    NORMALIZATION_VERSION,
     TIME_FEATURE_ORDER,
     TIME_FEATURE_VERSION,
     ResidualStatistics,
@@ -19,7 +20,7 @@ from uvdownscaler.errors import CheckpointCompatibilityError
 from uvdownscaler.models.deterministic import DeterministicUNet
 from uvdownscaler.models.diffusion import EDMPrecond
 
-BUNDLE_SCHEMA_VERSION = 2
+BUNDLE_SCHEMA_VERSION = 3
 Stage = Literal["deterministic", "diffusion"]
 
 
@@ -104,6 +105,10 @@ def load_checkpoint_payload(path: str | Path) -> dict[str, Any]:
         detail = ""
         if payload["schema_version"] == 1:
             detail = " Schema 1 predates required time FiLM conditioning; retrain the checkpoint."
+        elif payload["schema_version"] == 2:
+            detail = (
+                " Schema 2 uses the old normalization contract; run prepare-statistics and retrain."
+            )
         raise CheckpointCompatibilityError(
             f"Unsupported checkpoint schema {payload['schema_version']}; "
             f"expected {BUNDLE_SCHEMA_VERSION}.{detail}"
@@ -119,6 +124,8 @@ def _validate_time_contract(contract: Any, source: Path) -> None:
         raise CheckpointCompatibilityError("Checkpoint time-feature encoding is incompatible.")
     if contract.get("time_feature_order") != TIME_FEATURE_ORDER:
         raise CheckpointCompatibilityError("Checkpoint time-feature order is incompatible.")
+    if contract.get("normalization_version") != NORMALIZATION_VERSION:
+        raise CheckpointCompatibilityError("Checkpoint normalization contract is incompatible.")
 
 
 def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> torch.nn.Module:
@@ -150,7 +157,7 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
         "v_t-1",
         "u_t",
         "v_t",
-        "terrain_signed_log1p_normalized",
+        "terrain_land_signed_log1p_normalized_sea_zero",
         "land_sea_mask",
     ]
     if contract.get("model_channels") != expected_channels:

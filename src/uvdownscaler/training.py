@@ -21,7 +21,7 @@ from uvdownscaler.data import (
     ResidualStatistics,
     TrainingStatistics,
     UVDownscalerDataset,
-    compute_training_statistics,
+    load_statistics,
     make_dataloader,
 )
 from uvdownscaler.errors import ConfigurationError, DataValidationError
@@ -38,10 +38,10 @@ from uvdownscaler.models.diffusion import EDMPrecond, edm_training_loss, sample_
 def normalize_wind(values: Tensor, statistics: TrainingStatistics) -> Tensor:
     """Normalize physical ``[...,2,H,W]`` wind with channel-wise training statistics."""
 
-    means = values.new_tensor([statistics.wind.u_mean, statistics.wind.v_mean]).view(
+    means = values.new_tensor([statistics.target_wind.u_mean, statistics.target_wind.v_mean]).view(
         *([1] * (values.ndim - 3)), 2, 1, 1
     )
-    stds = values.new_tensor([statistics.wind.u_std, statistics.wind.v_std]).view(
+    stds = values.new_tensor([statistics.target_wind.u_std, statistics.target_wind.v_std]).view(
         *([1] * (values.ndim - 3)), 2, 1, 1
     )
     return (values - means) / stds
@@ -50,10 +50,10 @@ def normalize_wind(values: Tensor, statistics: TrainingStatistics) -> Tensor:
 def unnormalize_wind(values: Tensor, statistics: TrainingStatistics) -> Tensor:
     """Convert normalized wind to physical units using train-only statistics."""
 
-    means = values.new_tensor([statistics.wind.u_mean, statistics.wind.v_mean]).view(
+    means = values.new_tensor([statistics.target_wind.u_mean, statistics.target_wind.v_mean]).view(
         *([1] * (values.ndim - 3)), 2, 1, 1
     )
-    stds = values.new_tensor([statistics.wind.u_std, statistics.wind.v_std]).view(
+    stds = values.new_tensor([statistics.target_wind.u_std, statistics.target_wind.v_std]).view(
         *([1] * (values.ndim - 3)), 2, 1, 1
     )
     return values * stds + means
@@ -91,6 +91,7 @@ class UVDataModule(L.LightningDataModule):
             self.val_dataset = UVDownscalerDataset(self.catalog, "val", self.statistics)
         if stage in {None, "test"} and self.test_dataset is None:
             self.test_dataset = UVDownscalerDataset(self.catalog, "test", self.statistics)
+        self.catalog.log_high_res_cache_summary()
 
     def train_dataloader(self) -> DataLoader[dict[str, Tensor]]:
         assert self.train_dataset is not None
@@ -503,7 +504,8 @@ def train_stage(config: ProjectConfig, stage: Literal["deterministic", "diffusio
     L.seed_everything(config.training.seed, workers=True)
     catalog = NetCDFCatalog(config)
     if stage == "deterministic":
-        statistics = compute_training_statistics(catalog)
+        statistics = load_statistics(catalog)
+        assert statistics is not None
         datamodule = UVDataModule(config, statistics)
         deterministic_module = DeterministicLightningModule(config, statistics)
         trainer = _make_trainer(config, stage)

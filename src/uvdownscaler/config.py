@@ -34,7 +34,10 @@ class DataConfig:
     num_workers: int = 4
     pin_memory: bool = True
     persistent_workers: bool = True
+    cache_low_res: bool = True
+    cache_high_res: bool = True
     stats_chunk_times: int = 256
+    statistics_file: str = "outputs/statistics/training_statistics.json"
 
 
 @dataclass(slots=True)

@@ -6,8 +6,13 @@ import atexit
 import calendar
 import contextlib
 import gc
+import json
+import logging
 import math
 import os
+import tempfile
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -36,15 +41,18 @@ TIME_FEATURE_ORDER = [
     "sin_day_position",
     "cos_day_position",
 ]
+NORMALIZATION_VERSION = "input-lowres-v1-land-terrain-v1"
+STATISTICS_SCHEMA_VERSION = 1
 
 # Static coordinates can differ from HR coordinates by a few float32 ULPs after
 # source processing. This tolerance is far smaller than the actual grid spacing.
 _STATIC_COORDINATE_TOLERANCE_DEGREES = 1.0e-5
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
 class WindStatistics:
-    """Physical-unit target wind statistics computed from training targets only."""
+    """Physical-unit wind statistics for input or target fields."""
 
     u_mean: float
     u_std: float
@@ -57,7 +65,7 @@ class WindStatistics:
 
 @dataclass(frozen=True, slots=True)
 class TerrainStatistics:
-    """Statistics of signed-log terrain over the complete target grid."""
+    """Land-only statistics of signed-log terrain."""
 
     mean: float
     std: float
@@ -70,32 +78,51 @@ class TerrainStatistics:
 class TrainingStatistics:
     """All normalization constants, serialized into stage-one checkpoints."""
 
-    wind: WindStatistics
+    input_wind: WindStatistics
+    target_wind: WindStatistics
     terrain: TerrainStatistics
 
     def to_dict(self) -> dict[str, Any]:
-        return {"wind": self.wind.to_dict(), "terrain": self.terrain.to_dict()}
+        return {
+            "input_wind": self.input_wind.to_dict(),
+            "target_wind": self.target_wind.to_dict(),
+            "terrain": self.terrain.to_dict(),
+        }
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> TrainingStatistics:
         try:
             result = cls(
-                wind=WindStatistics(**value["wind"]),
+                input_wind=WindStatistics(**value["input_wind"]),
+                target_wind=WindStatistics(**value["target_wind"]),
                 terrain=TerrainStatistics(**value["terrain"]),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise DataValidationError(f"Invalid training statistics: {exc}") from exc
         values = [
-            result.wind.u_mean,
-            result.wind.u_std,
-            result.wind.v_mean,
-            result.wind.v_std,
+            result.input_wind.u_mean,
+            result.input_wind.u_std,
+            result.input_wind.v_mean,
+            result.input_wind.v_std,
+            result.target_wind.u_mean,
+            result.target_wind.u_std,
+            result.target_wind.v_mean,
+            result.target_wind.v_std,
             result.terrain.mean,
             result.terrain.std,
         ]
         if not all(math.isfinite(item) for item in values):
             raise DataValidationError("Training statistics must all be finite.")
-        if min(result.wind.u_std, result.wind.v_std, result.terrain.std) <= 0:
+        if (
+            min(
+                result.input_wind.u_std,
+                result.input_wind.v_std,
+                result.target_wind.u_std,
+                result.target_wind.v_std,
+                result.terrain.std,
+            )
+            <= 0
+        ):
             raise DataValidationError("Training statistics standard deviations must be positive.")
         return result
 
@@ -142,11 +169,13 @@ class CatalogReport:
 
 
 class _WorkerFiles:
-    """Per-process lazy NetCDF handles. Forked workers never share file objects."""
+    """Per-process lazy NetCDF handles and decoded training caches."""
 
     def __init__(self) -> None:
         self.pid = os.getpid()
         self.datasets: dict[Path, xr.Dataset] = {}
+        self.low_res_series: dict[tuple[Path, str], NDArray[np.float32]] = {}
+        self.static_fields: dict[tuple[Path, str], NDArray[np.float32]] = {}
         atexit.register(self.close)
 
     def get(self, path: Path) -> xr.Dataset:
@@ -165,6 +194,8 @@ class _WorkerFiles:
             with contextlib.suppress(Exception):
                 dataset.close()
         self.datasets.clear()
+        self.low_res_series.clear()
+        self.static_fields.clear()
 
 
 def _datetime64(value: Any) -> np.datetime64:
@@ -247,6 +278,7 @@ class NetCDFCatalog:
             )
         self.high_files = self._discover_high_files()
         self.low_files = self._discover_low_files()
+        self._low_file_set = frozenset(self.low_files)
         self.static_file = self._required_file(config.data.static_file)
 
         self.low_lat, self.low_lon = self._read_grid(
@@ -261,9 +293,19 @@ class NetCDFCatalog:
         self._validate_all_files()
         self.low_time_locations = self._collect_times(self.low_files)
         self.high_time_locations = self._collect_times(self.high_files)
+        self._high_res_cache: dict[tuple[Path, str], NDArray[np.float32]] = {}
+        self._high_res_cache_pending_log = False
         self.split_times: dict[str, list[np.datetime64]] = {}
         self.split_dropped: dict[str, int] = {}
         self._build_split_index()
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Omit fork-shared high-resolution arrays if a dataset must be pickled."""
+
+        state = dict(self.__dict__)
+        state["_high_res_cache"] = {}
+        state["_high_res_cache_pending_log"] = False
+        return state
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -517,6 +559,84 @@ class NetCDFCatalog:
             raise ValueError(f"Unknown split {split!r}; choose train, val, or test.")
         return list(self.split_times[split])
 
+    def ensure_high_res_cached(self, times: Iterable[np.datetime64]) -> None:
+        """Load only high-resolution arrays needed by ``times`` before worker fork."""
+
+        if not self.config.data.cache_high_res:
+            return
+        missing_by_path: dict[Path, set[str]] = defaultdict(set)
+        for timestamp in times:
+            location = self.high_time_locations.get(timestamp)
+            if location is None:
+                raise MissingDataError(f"No high-resolution target time for {timestamp}.")
+            path, _ = location
+            for variable in self.config.data.high_res_variables:
+                if (path, variable) not in self._high_res_cache:
+                    missing_by_path[path].add(variable)
+
+        for path, variables in missing_by_path.items():
+            try:
+                with xr.open_dataset(path, engine="netcdf4", decode_times=True) as dataset:
+                    expected_shape = (dataset.sizes["time"], *self.shape)
+                    for variable in sorted(variables):
+                        try:
+                            field = dataset[variable]
+                            if "height" in field.dims:
+                                field = field.isel(height=0)
+                            loaded = field.transpose("time", "lat", "lon").load()
+                            values = np.asarray(loaded.values, dtype=np.float32)
+                        except Exception as exc:
+                            raise DataValidationError(
+                                f"Cannot cache high-resolution {variable} from {path}: {exc}"
+                            ) from exc
+                        if values.shape != expected_shape:
+                            raise DataValidationError(
+                                f"Cached high-resolution {variable} from {path} has shape "
+                                f"{values.shape}, expected {expected_shape}."
+                            )
+                        self._high_res_cache[(path, variable)] = values
+            except DataValidationError:
+                raise
+            except Exception as exc:
+                raise DataValidationError(
+                    f"Cannot cache high-resolution data from {path}: {exc}"
+                ) from exc
+            self._high_res_cache_pending_log = True
+
+    def log_high_res_cache_summary(self) -> None:
+        """Log one concise summary for newly completed parent-process HR preloads."""
+
+        if not self._high_res_cache_pending_log:
+            return
+        paths = {path for path, _ in self._high_res_cache}
+        variables = {variable for _, variable in self._high_res_cache}
+        size_gib = sum(values.nbytes for values in self._high_res_cache.values()) / (1024**3)
+        # The CLI does not change root logging from its WARNING default, so use
+        # WARNING to ensure this one-time memory notice remains visible.
+        _LOGGER.warning(
+            "High-resolution target cache ready: %d file(s), %d variable(s), "
+            "%d array(s), approximately %.2f GiB.",
+            len(paths),
+            len(variables),
+            len(self._high_res_cache),
+            size_gib,
+        )
+        self._high_res_cache_pending_log = False
+
+    def _load_low_res_series(
+        self, dataset: xr.Dataset, path: Path, variable: str
+    ) -> NDArray[np.float32]:
+        try:
+            field = dataset[variable]
+            if "height" in field.dims:
+                field = field.isel(height=0)
+            loaded = field.transpose("time", "lat", "lon").load()
+            return np.asarray(loaded.values, dtype=np.float32)
+        except Exception as exc:
+            raise DataValidationError(
+                f"Cannot cache {variable} from low-resolution file {path}: {exc}"
+            ) from exc
+
     def _slice_field(
         self,
         files: _WorkerFiles,
@@ -524,7 +644,55 @@ class NetCDFCatalog:
         variable: str,
         time_index: int | None,
     ) -> NDArray[np.float32]:
+        if (
+            self.config.data.cache_high_res
+            and time_index is not None
+            and (path, variable) in self._high_res_cache
+        ):
+            try:
+                values = self._high_res_cache[(path, variable)][time_index]
+            except Exception as exc:
+                raise DataValidationError(
+                    f"Cannot read cached high-resolution {variable} at time index "
+                    f"{time_index} from {path}: {exc}"
+                ) from exc
+            if values.shape != self.shape:
+                raise DataValidationError(
+                    f"Cached high-resolution {variable} from {path} has slice shape "
+                    f"{values.shape}, expected {self.shape}."
+                )
+            if not np.all(np.isfinite(values)):
+                count = int(np.size(values) - np.isfinite(values).sum())
+                raise MissingDataError(
+                    f"{path}:{variable} at time index {time_index} contains "
+                    f"{count} non-finite values."
+                )
+            return values
+
         dataset = files.get(path)
+        if self.config.data.cache_low_res and path in self._low_file_set and time_index is not None:
+            cache_key = (path, variable)
+            if cache_key not in files.low_res_series:
+                files.low_res_series[cache_key] = self._load_low_res_series(dataset, path, variable)
+            expected_shape = (dataset.sizes["lat"], dataset.sizes["lon"])
+            try:
+                values = files.low_res_series[cache_key][time_index]
+            except Exception as exc:
+                raise DataValidationError(
+                    f"Cannot read {variable} at time index {time_index} from {path}: {exc}"
+                ) from exc
+            if values.shape != expected_shape:
+                raise DataValidationError(
+                    f"Read {variable} from {path} with shape {values.shape}, "
+                    f"expected {expected_shape}."
+                )
+            if not np.all(np.isfinite(values)):
+                count = int(np.size(values) - np.isfinite(values).sum())
+                raise MissingDataError(
+                    f"{path}:{variable} at time index {time_index} contains "
+                    f"{count} non-finite values."
+                )
+            return values
         try:
             field = dataset[variable]
             if time_index is not None:
@@ -600,6 +768,17 @@ class NetCDFCatalog:
 
     def _load_static_field(self, files: _WorkerFiles, variable: str) -> NDArray[np.float32]:
         dataset = files.get(self.static_file)
+        cache_key = (self.static_file, variable)
+        cached = files.static_fields.get(cache_key)
+        if cached is not None:
+            if cached.shape != self.shape:
+                raise DataValidationError(
+                    f"Aligned static field {variable} has shape {cached.shape}, "
+                    f"expected {self.shape}."
+                )
+            if not np.all(np.isfinite(cached)):
+                raise MissingDataError(f"{self.static_file}:{variable} contains non-finite values.")
+            return cached
         lat_indices = _static_coordinate_indices(
             self.static_lat,
             self.high_lat,
@@ -626,6 +805,7 @@ class NetCDFCatalog:
             )
         if not np.all(np.isfinite(values)):
             raise MissingDataError(f"{self.static_file}:{variable} contains non-finite values.")
+        files.static_fields[cache_key] = values
         return values
 
     def count_missing(self) -> dict[str, int]:
@@ -706,6 +886,8 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
             )
         self.statistics = statistics
         self._files: _WorkerFiles | None = None
+        if self.catalog.config.data.cache_high_res and split in {"train", "val"}:
+            self.catalog.ensure_high_res_cached(self.times)
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -734,24 +916,37 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
             target_time, self._worker_files()
         )
         log_elevation = np.sign(elevation) * np.log1p(np.abs(elevation))
+        land = mask > 0.5
         if self.statistics is None:
             wind_for_model = history.transpose(0, 1, 2, 3).copy()
-            terrain_for_model = log_elevation
+            terrain_for_model = np.where(land, log_elevation, 0.0)
             target_for_model = target
+            baseline_for_model = history[-1].copy()
         else:
-            means = np.array(
-                [self.statistics.wind.u_mean, self.statistics.wind.v_mean],
+            input_means = np.array(
+                [self.statistics.input_wind.u_mean, self.statistics.input_wind.v_mean],
                 dtype=np.float32,
             )[None, :, None, None]
-            stds = np.array(
-                [self.statistics.wind.u_std, self.statistics.wind.v_std],
+            input_stds = np.array(
+                [self.statistics.input_wind.u_std, self.statistics.input_wind.v_std],
                 dtype=np.float32,
             )[None, :, None, None]
-            wind_for_model = (history - means) / stds
-            target_for_model = (target - means[0]) / stds[0]
-            terrain_for_model = (
-                log_elevation - self.statistics.terrain.mean
-            ) / self.statistics.terrain.std
+            target_means = np.array(
+                [self.statistics.target_wind.u_mean, self.statistics.target_wind.v_mean],
+                dtype=np.float32,
+            )[None, :, None, None]
+            target_stds = np.array(
+                [self.statistics.target_wind.u_std, self.statistics.target_wind.v_std],
+                dtype=np.float32,
+            )[None, :, None, None]
+            wind_for_model = (history - input_means) / input_stds
+            target_for_model = (target - target_means[0]) / target_stds[0]
+            baseline_for_model = (history[-1] - target_means[0]) / target_stds[0]
+            terrain_for_model = np.where(
+                land,
+                (log_elevation - self.statistics.terrain.mean) / self.statistics.terrain.std,
+                0.0,
+            )
 
         return {
             "wind": torch.from_numpy(np.ascontiguousarray(wind_for_model, dtype=np.float32)),
@@ -761,7 +956,7 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
             "mask": torch.from_numpy(np.ascontiguousarray(mask[None, :, :], dtype=np.float32)),
             "target": torch.from_numpy(np.ascontiguousarray(target_for_model, dtype=np.float32)),
             "baseline": torch.from_numpy(
-                np.ascontiguousarray(wind_for_model[-1].copy(), dtype=np.float32)
+                np.ascontiguousarray(baseline_for_model, dtype=np.float32)
             ),
             "raw_target": torch.from_numpy(np.ascontiguousarray(target, dtype=np.float32)),
             "raw_baseline": torch.from_numpy(
@@ -774,12 +969,60 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
         return f"UVDownscalerDataset(split={self.split!r}, samples={len(self)}, shape={self.catalog.shape})"
 
 
+def _merge_moments(
+    count: int,
+    mean: float,
+    m2: float,
+    values: NDArray[np.float64],
+    *,
+    weights: NDArray[np.float64] | None = None,
+) -> tuple[int, float, float]:
+    """Merge a finite batch into population Welford moments."""
+
+    flat = np.asarray(values, dtype=np.float64)
+    if not np.all(np.isfinite(flat)):
+        raise MissingDataError("Non-finite values prevent normalization statistics.")
+    if weights is None:
+        batch_count = int(flat.size)
+        batch_mean = float(flat.mean())
+        batch_m2 = float(np.square(flat - batch_mean, dtype=np.float64).sum())
+    else:
+        if flat.ndim < 1 or len(weights) != flat.shape[0]:
+            raise ValueError("weights must match the first dimension of values")
+        repeated = np.asarray(weights, dtype=np.float64).reshape((-1,) + (1,) * (flat.ndim - 1))
+        batch_count = int(repeated.sum() * int(np.prod(flat.shape[1:])))
+        batch_mean = float((flat * repeated).sum(dtype=np.float64) / batch_count)
+        batch_m2 = float((np.square(flat - batch_mean) * repeated).sum(dtype=np.float64))
+    if batch_count == 0:
+        return count, mean, m2
+    if count == 0:
+        return batch_count, batch_mean, batch_m2
+    total = count + batch_count
+    delta = batch_mean - mean
+    return (
+        total,
+        mean + delta * batch_count / total,
+        m2 + batch_m2 + delta * delta * count * batch_count / total,
+    )
+
+
+def _load_time_chunk(
+    dataset: xr.Dataset, variable: str, indices: NDArray[np.intp]
+) -> NDArray[np.float64]:
+    """Load a time chunk with the same height and dimension semantics as random access."""
+
+    field = dataset[variable].isel(time=indices)
+    if "height" in field.dims:
+        field = field.isel(height=0)
+    return np.asarray(field.transpose("time", "lat", "lon").load().values, dtype=np.float64)
+
+
 def compute_training_statistics(catalog: NetCDFCatalog) -> TrainingStatistics:
-    """Stream target-year high-resolution fields to obtain train-only normalization."""
+    """Compute input, target, and land-only terrain statistics from training data."""
 
     config = catalog.config
-    sum_u = sum_v = sum_u2 = sum_v2 = 0.0
-    count = 0
+    target_count_u = target_count_v = 0
+    target_mean_u = target_mean_v = target_m2_u = target_m2_v = 0.0
     train_years = set(config.split.train_years)
     for path in catalog.high_files:
         with xr.open_dataset(path, engine="netcdf4", decode_times=True) as dataset:
@@ -791,42 +1034,190 @@ def compute_training_statistics(catalog: NetCDFCatalog) -> TrainingStatistics:
                 continue
             for start in range(0, train_indices.size, config.data.stats_chunk_times):
                 time_indices = train_indices[start : start + config.data.stats_chunk_times]
-                u = np.asarray(
-                    dataset[config.data.high_res_variables[0]].isel(time=time_indices).load().values
-                )
-                v = np.asarray(
-                    dataset[config.data.high_res_variables[1]].isel(time=time_indices).load().values
-                )
+                u = _load_time_chunk(dataset, config.data.high_res_variables[0], time_indices)
+                v = _load_time_chunk(dataset, config.data.high_res_variables[1], time_indices)
                 if not np.all(np.isfinite(u)) or not np.all(np.isfinite(v)):
                     raise MissingDataError(f"Non-finite target wind in {path} prevents statistics.")
-                sum_u += float(u.sum(dtype=np.float64))
-                sum_v += float(v.sum(dtype=np.float64))
-                sum_u2 += float(np.square(u, dtype=np.float64).sum())
-                sum_v2 += float(np.square(v, dtype=np.float64).sum())
-                count += u.size
-    if count == 0:
+                target_count_u, target_mean_u, target_m2_u = _merge_moments(
+                    target_count_u, target_mean_u, target_m2_u, u
+                )
+                target_count_v, target_mean_v, target_m2_v = _merge_moments(
+                    target_count_v, target_mean_v, target_m2_v, v
+                )
+    if target_count_u == 0 or target_count_u != target_count_v:
         raise DataValidationError("No target samples belong to the configured training years.")
-    mean_u = sum_u / count
-    mean_v = sum_v / count
-    std_u = math.sqrt(max(sum_u2 / count - mean_u**2, 0.0))
-    std_v = math.sqrt(max(sum_v2 / count - mean_v**2, 0.0))
-    if min(std_u, std_v) <= np.finfo(np.float32).eps:
+    target_std_u = math.sqrt(max(target_m2_u / target_count_u, 0.0))
+    target_std_v = math.sqrt(max(target_m2_v / target_count_v, 0.0))
+    if min(target_std_u, target_std_v) <= np.finfo(np.float32).eps:
         raise DataValidationError("Training wind standard deviation is numerically zero.")
+
+    input_count_u = input_count_v = 0
+    input_mean_u = input_mean_v = input_m2_u = input_m2_v = 0.0
+    occurrences: dict[Path, Counter[int]] = defaultdict(Counter)
+    for timestamp in catalog.times_for_split("train"):
+        for offset in range(config.data.history_hours, -1, -1):
+            location = catalog.low_time_locations.get(timestamp - np.timedelta64(offset, "h"))
+            if location is None:
+                raise MissingDataError(f"No low-resolution source time for {timestamp}.")
+            path, time_index = location
+            occurrences[path][time_index] += 1
+    for path, counts in occurrences.items():
+        with xr.open_dataset(path, engine="netcdf4", decode_times=True) as dataset:
+            indices = np.asarray(sorted(counts), dtype=np.intp)
+            for start in range(0, indices.size, config.data.stats_chunk_times):
+                selected = indices[start : start + config.data.stats_chunk_times]
+                multiplicity = np.asarray(
+                    [counts[int(index)] for index in selected], dtype=np.float64
+                )
+                u = _load_time_chunk(dataset, config.data.low_res_variables[0], selected)
+                v = _load_time_chunk(dataset, config.data.low_res_variables[1], selected)
+                if not np.all(np.isfinite(u)) or not np.all(np.isfinite(v)):
+                    raise MissingDataError(f"Non-finite input wind in {path} prevents statistics.")
+                input_count_u, input_mean_u, input_m2_u = _merge_moments(
+                    input_count_u,
+                    input_mean_u,
+                    input_m2_u,
+                    u,
+                    weights=multiplicity,
+                )
+                input_count_v, input_mean_v, input_m2_v = _merge_moments(
+                    input_count_v,
+                    input_mean_v,
+                    input_m2_v,
+                    v,
+                    weights=multiplicity,
+                )
+    if input_count_u == 0 or input_count_u != input_count_v:
+        raise DataValidationError("No low-resolution input values belong to training samples.")
+    input_std_u = math.sqrt(max(input_m2_u / input_count_u, 0.0))
+    input_std_v = math.sqrt(max(input_m2_v / input_count_v, 0.0))
+    if min(input_std_u, input_std_v) <= np.finfo(np.float32).eps:
+        raise DataValidationError("Training input wind standard deviation is numerically zero.")
 
     with xr.open_dataset(catalog.static_file, engine="netcdf4") as dataset:
         elevation = np.asarray(dataset["elevation"].load().values, dtype=np.float64)
+        static_mask = np.asarray(dataset["land_sea_mask"].load().values, dtype=np.float64)
     if not np.all(np.isfinite(elevation)):
         raise MissingDataError(
             "Elevation contains non-finite values; terrain statistics are invalid."
         )
+    lat_indices = _static_coordinate_indices(
+        catalog.static_lat, catalog.high_lat, coordinate_name="lat", static_path=catalog.static_file
+    )
+    lon_indices = _static_coordinate_indices(
+        catalog.static_lon, catalog.high_lon, coordinate_name="lon", static_path=catalog.static_file
+    )
+    elevation = elevation[np.ix_(lat_indices, lon_indices)]
+    static_mask = static_mask[np.ix_(lat_indices, lon_indices)]
     transformed = np.sign(elevation) * np.log1p(np.abs(elevation))
-    terrain_std = float(transformed.std())
+    land_values = transformed[static_mask > 0.5]
+    if land_values.size == 0:
+        raise DataValidationError("No land cells are available for terrain statistics.")
+    _, terrain_mean, terrain_m2 = _merge_moments(0, 0.0, 0.0, land_values)
+    terrain_std = math.sqrt(max(terrain_m2 / land_values.size, 0.0))
     if terrain_std <= np.finfo(np.float32).eps:
         raise DataValidationError("Transformed terrain standard deviation is numerically zero.")
     return TrainingStatistics(
-        wind=WindStatistics(mean_u, std_u, mean_v, std_v),
-        terrain=TerrainStatistics(float(transformed.mean()), terrain_std),
+        input_wind=WindStatistics(input_mean_u, input_std_u, input_mean_v, input_std_v),
+        target_wind=WindStatistics(target_mean_u, target_std_u, target_mean_v, target_std_v),
+        terrain=TerrainStatistics(terrain_mean, terrain_std),
     )
+
+
+def _statistics_path(config: ProjectConfig) -> Path:
+    return Path(config.data.statistics_file).expanduser()
+
+
+def statistics_provenance(catalog: NetCDFCatalog) -> dict[str, Any]:
+    """Return deterministic metadata identifying the data used for statistics."""
+
+    low_paths = {
+        catalog.low_time_locations[timestamp - np.timedelta64(offset, "h")][0]
+        for timestamp in catalog.times_for_split("train")
+        for offset in range(catalog.config.data.history_hours, -1, -1)
+    }
+    high_paths = {
+        catalog.root / catalog.config.data.high_res_template.format(year=year)
+        for year in catalog.config.split.train_years
+    }
+    paths = [*sorted(low_paths), *sorted(high_paths), catalog.static_file]
+    return {
+        "normalization_version": NORMALIZATION_VERSION,
+        "train_years": list(catalog.config.split.train_years),
+        "low_res_variables": list(catalog.config.data.low_res_variables),
+        "high_res_variables": list(catalog.config.data.high_res_variables),
+        "history_hours": catalog.config.data.history_hours,
+        "low_grid": {"lat": catalog.low_lat.tolist(), "lon": catalog.low_lon.tolist()},
+        "high_grid": {"lat": catalog.high_lat.tolist(), "lon": catalog.high_lon.tolist()},
+        "static_grid": {"lat": catalog.static_lat.tolist(), "lon": catalog.static_lon.tolist()},
+        "files": [
+            {
+                "path": path.name,
+                "size": path.stat().st_size,
+                "mtime_ns": path.stat().st_mtime_ns,
+            }
+            for path in paths
+        ],
+    }
+
+
+def save_statistics(catalog: NetCDFCatalog, statistics: TrainingStatistics) -> Path:
+    """Atomically save statistics and provenance to the configured local JSON path."""
+
+    destination = _statistics_path(catalog.config)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": STATISTICS_SCHEMA_VERSION,
+        "provenance": statistics_provenance(catalog),
+        "statistics": statistics.to_dict(),
+    }
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_name, destination)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary_name)
+        raise
+    return destination
+
+
+def load_statistics(catalog: NetCDFCatalog, *, required: bool = True) -> TrainingStatistics | None:
+    """Load and strictly validate cached statistics for the current catalog."""
+
+    source = _statistics_path(catalog.config)
+    if not source.is_file():
+        if required:
+            raise DataValidationError(
+                f"Statistics cache does not exist: {source}. Run `uvdownscaler prepare-statistics`."
+            )
+        return None
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("statistics cache top level must be a JSON object")
+        if payload.get("schema_version") != STATISTICS_SCHEMA_VERSION:
+            raise ValueError("unsupported statistics schema")
+        expected = statistics_provenance(catalog)
+        if payload.get("provenance") != expected:
+            raise ValueError("statistics provenance does not match current data/configuration")
+        statistics = TrainingStatistics.from_dict(payload["statistics"])
+    except (
+        OSError,
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        DataValidationError,
+    ) as exc:
+        raise DataValidationError(
+            f"Invalid statistics cache {source}: {exc}. Run `uvdownscaler prepare-statistics --force`."
+        ) from exc
+    return statistics
 
 
 def make_dataloader(
@@ -871,6 +1262,8 @@ def data_contract(config: ProjectConfig) -> dict[str, Any]:
         "grid_convention": GRID_CONVENTION,
         "time_feature_version": TIME_FEATURE_VERSION,
         "time_feature_order": list(TIME_FEATURE_ORDER),
+        "normalization_version": NORMALIZATION_VERSION,
+        "terrain_normalization": "land_only_signed_log1p_sea_zero",
     }
 
 
@@ -881,6 +1274,6 @@ CHANNEL_ORDER = [
     "v_t-1",
     "u_t",
     "v_t",
-    "terrain_signed_log1p_normalized",
+    "terrain_land_signed_log1p_normalized_sea_zero",
     "land_sea_mask",
 ]

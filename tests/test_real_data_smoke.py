@@ -38,7 +38,8 @@ def test_real_netcdf_and_gpu_stages(tmp_path: Path) -> None:
     config.diffusion.sampler_steps = 2
     config.diffusion.ensemble_members = 16
     statistics = TrainingStatistics(
-        wind=WindStatistics(0.0, 5.0, 0.0, 5.0),
+        input_wind=WindStatistics(0.0, 5.0, 0.0, 5.0),
+        target_wind=WindStatistics(0.0, 5.0, 0.0, 5.0),
         terrain=TerrainStatistics(0.0, 1.0),
     )
     catalog = NetCDFCatalog(config)
