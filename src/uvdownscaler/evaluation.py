@@ -32,6 +32,7 @@ class _RegionAccumulator:
     bias: float = 0.0
     wind_squared_error: float = 0.0
     wind_direction_absolute_error: float = 0.0
+    wind_direction_squared_error: float = 0.0
     wind_direction_count: int = 0
     crps: float = 0.0
     crps_count: int = 0
@@ -80,6 +81,9 @@ class _RegionAccumulator:
         self.wind_direction_absolute_error += float(
             (direction_error.abs() * direction_valid).sum().item()
         )
+        self.wind_direction_squared_error += float(
+            (direction_error.square() * direction_valid).sum().item()
+        )
         self.wind_direction_count += int(direction_valid.sum().item())
 
     def add_ensemble(
@@ -122,18 +126,25 @@ class _RegionAccumulator:
         if self.count == 0:
             return {}
         result = {
-            "rmse": math.sqrt(self.squared_error / (2.0 * self.count)),
-            "mae": self.absolute_error / (2.0 * self.count),
-            "bias": self.bias / (2.0 * self.count),
-            "wind_speed_rmse": math.sqrt(self.wind_squared_error / self.count),
+            "rmse": math.sqrt(self.squared_error / self.count),
+            "mae": self.absolute_error / self.count,
+            "bias": self.bias / self.count,
+            "wind_speed_rmse": math.sqrt(self.wind_squared_error / (self.count / 2.0)),
             "wind_direction_mae_deg": (
                 math.degrees(self.wind_direction_absolute_error / self.wind_direction_count)
                 if self.wind_direction_count
                 else None
             ),
+            "wind_direction_rmse_deg": (
+                math.degrees(
+                    math.sqrt(self.wind_direction_squared_error / self.wind_direction_count)
+                )
+                if self.wind_direction_count
+                else None
+            ),
         }
         if ensemble and self.crps_count:
-            result["crps"] = self.crps / (2.0 * self.crps_count)
+            result["crps"] = self.crps / self.crps_count
             mean_spread = self.spread_sum / self.spread_skill_count
             mean_skill = self.skill_sum / self.spread_skill_count
             result["spread"] = mean_spread

@@ -268,11 +268,14 @@ uvdownscaler evaluate \
   --split test --device cuda --output outputs/metrics/diffusion_test.json
 ```
 
-两种阶段均报告 `all/land/sea` 的 RMSE、MAE、bias、风速 RMSE 和
-`wind_direction_mae_deg`。风向误差先由 `atan2(v, u)` 计算预测与真值方向，再按
+两种阶段均报告 `all/land/sea` 的 RMSE、MAE、bias、风速 RMSE、
+`wind_direction_mae_deg` 和 `wind_direction_rmse_deg`。u/v 的 RMSE、MAE、bias 按展开后
+的分量数平均；风速 RMSE 按空间格点数（u/v 分量数的一半）平均。风向误差先由
+`atan2(v, u)` 计算预测与真值方向，再按
 `[-180°, 180°]` 圆周差取绝对值的平均，因此 0°/360° 环绕不会产生虚假大误差。仅当
 预测和真值风速都不低于 `evaluation.wind_direction_min_speed`（默认 `0.5 m s-1`）时
-才纳入统计；某个区域没有有效格点时该指标为 `null`。扩散阶段额外报告 CRPS、平均
+才纳入统计；风向 MAE 和 RMSE 均使用这套筛选，某个区域没有有效格点时指标为 `null`。
+扩散阶段额外报告 CRPS（按有效 u/v 分量数平均）、平均
 spread、spread-skill ratio 和 spread-skill correlation。评估默认使用配置中
 的 16 成员和 18 步 Heun 采样；`--limit` 可用于冒烟测试。扩散评估使用独立的
 `diffusion.inference_batch_size`，并通过 `diffusion.member_chunk_size` 分块执行成员采样。
