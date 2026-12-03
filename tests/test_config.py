@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -60,16 +61,18 @@ def test_statistics_configuration_validation(project_config: ProjectConfig) -> N
 
 def test_low_res_cache_default_and_boolean_validation(project_config: ProjectConfig) -> None:
     assert project_config.data.cache_low_res is True
+    data_config = cast(Any, project_config.data)
     for invalid_value in (0, 1, "true", None):
-        project_config.data.cache_low_res = invalid_value
+        data_config.cache_low_res = invalid_value
         with pytest.raises(ConfigurationError, match=r"cache_low_res.*boolean"):
             validate_config(project_config)
 
 
 def test_high_res_cache_default_and_boolean_validation(project_config: ProjectConfig) -> None:
     assert project_config.data.cache_high_res is True
+    data_config = cast(Any, project_config.data)
     for invalid_value in (0, 1, "true", None):
-        project_config.data.cache_high_res = invalid_value
+        data_config.cache_high_res = invalid_value
         with pytest.raises(ConfigurationError, match=r"cache_high_res.*boolean"):
             validate_config(project_config)
 

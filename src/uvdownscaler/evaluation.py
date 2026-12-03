@@ -220,43 +220,82 @@ def evaluate_split(
         shuffle=False,
         num_workers=0,
     )
-    accumulators = {
-        "all": _RegionAccumulator(),
-        "land": _RegionAccumulator(),
-        "sea": _RegionAccumulator(),
-    }
+    region_names = ("all", "land", "sea")
+    accumulators = {name: _RegionAccumulator() for name in region_names}
+    baseline_accumulators = {name: _RegionAccumulator() for name in region_names}
+    monthly: dict[str, dict[str, Any]] = {}
+    loader_batch_size = inference_loader_batch_size(config, stage)
     for batch_index, batch in enumerate(loader):
         moved = {key: value.to(device) for key, value in batch.items()}
         mask = moved["mask"]
+        batch_start = batch_index * loader_batch_size
+        batch_end = batch_start + moved["raw_target"].shape[0]
+        batch_months = [
+            np.datetime_as_string(time, unit="M") for time in dataset.times[batch_start:batch_end]
+        ]
         if stage == "deterministic":
             prediction = inference.deterministic_batch(moved)
-            for name, validity in (
-                ("all", torch.ones_like(mask)),
-                ("land", mask),
-                ("sea", 1.0 - mask),
-            ):
-                accumulators[name].add_deterministic(
-                    prediction,
-                    moved["raw_target"],
-                    validity,
-                    config.evaluation.wind_direction_min_speed,
-                )
+            members = None
         else:
             members, prediction = inference.diffusion_ensemble(
                 moved, seed=diffusion_batch_seed(inference.seed, batch_index)
             )
-            for name, validity in (
-                ("all", torch.ones_like(mask)),
-                ("land", mask),
-                ("sea", 1.0 - mask),
-            ):
-                accumulators[name].add_deterministic(
-                    prediction,
-                    moved["raw_target"],
-                    validity,
+        region_validities = {
+            "all": torch.ones_like(mask),
+            "land": mask,
+            "sea": 1.0 - mask,
+        }
+        for name, validity in region_validities.items():
+            accumulators[name].add_deterministic(
+                prediction,
+                moved["raw_target"],
+                validity,
+                config.evaluation.wind_direction_min_speed,
+            )
+            if members is not None:
+                accumulators[name].add_ensemble(members, moved["raw_target"], validity, prediction)
+            baseline_accumulators[name].add_deterministic(
+                moved["raw_baseline"],
+                moved["raw_target"],
+                validity,
+                config.evaluation.wind_direction_min_speed,
+            )
+        for month in dict.fromkeys(batch_months):
+            local_indices = [index for index, value in enumerate(batch_months) if value == month]
+            index_tensor = torch.tensor(local_indices, device=device, dtype=torch.long)
+            selected_prediction = prediction.index_select(0, index_tensor)
+            selected_target = moved["raw_target"].index_select(0, index_tensor)
+            selected_baseline = moved["raw_baseline"].index_select(0, index_tensor)
+            selected_members = (
+                members.index_select(1, index_tensor) if members is not None else None
+            )
+            monthly_batch = monthly.setdefault(
+                month,
+                {
+                    "samples": 0,
+                    "accumulators": {name: _RegionAccumulator() for name in region_names},
+                    "baseline_accumulators": {name: _RegionAccumulator() for name in region_names},
+                },
+            )
+            monthly_batch["samples"] += len(local_indices)
+            for name, validity in region_validities.items():
+                selected_validity = validity.index_select(0, index_tensor)
+                monthly_batch["accumulators"][name].add_deterministic(
+                    selected_prediction,
+                    selected_target,
+                    selected_validity,
                     config.evaluation.wind_direction_min_speed,
                 )
-                accumulators[name].add_ensemble(members, moved["raw_target"], validity, prediction)
+                monthly_batch["baseline_accumulators"][name].add_deterministic(
+                    selected_baseline,
+                    selected_target,
+                    selected_validity,
+                    config.evaluation.wind_direction_min_speed,
+                )
+                if selected_members is not None:
+                    monthly_batch["accumulators"][name].add_ensemble(
+                        selected_members, selected_target, selected_validity, selected_prediction
+                    )
     close_worker_files(dataset)
     return {
         "stage": stage,
@@ -266,6 +305,24 @@ def evaluate_split(
         "metrics": {
             name: accumulator.result(ensemble=stage == "diffusion")
             for name, accumulator in accumulators.items()
+        },
+        "baseline_metrics": {
+            name: accumulator.result(ensemble=False)
+            for name, accumulator in baseline_accumulators.items()
+        },
+        "monthly": {
+            month: {
+                "samples": values["samples"],
+                "metrics": {
+                    name: accumulator.result(ensemble=stage == "diffusion")
+                    for name, accumulator in values["accumulators"].items()
+                },
+                "baseline_metrics": {
+                    name: accumulator.result(ensemble=False)
+                    for name, accumulator in values["baseline_accumulators"].items()
+                },
+            }
+            for month, values in monthly.items()
         },
     }
 

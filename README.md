@@ -311,6 +311,14 @@ spread 定义一致。平均 skill 为零时 spread-skill ratio 为 `null`；样
 `diffusion.inference_batch_size`，并通过 `diffusion.member_chunk_size` 分块执行成员采样。
 两者默认均为 `1`；成员分块不改变固定 seed 下的成员噪声序列。
 
+评估 JSON 还包含 `baseline_metrics`，其结构与 `metrics` 相同，表示目标时刻的原始物理
+单位双线性插值 baseline；源网格范围外的目标点使用最近边界值延拓后再插值（按
+all/land/sea 区域直接累积误差）。`metrics` 始终只表示
+模型输出；扩散阶段的集合指标不会出现在 baseline 中。`monthly` 按目标样本时间的
+`YYYY-MM` 键组织，每项包含 `samples`、`metrics` 和 `baseline_metrics`，并使用与整体
+评估相同的区域及风向阈值约定。一个 DataLoader batch 跨月时会按样本切分月度统计，
+不会改变模型推理 batch 或 diffusion seed 序列；`--limit` 后的样本仍按实际目标月份归档。
+
 预测和评估会为每个 DataLoader batch 使用 `diffusion.seed + batch_index` 派生种子。
 相同配置和数据顺序下，完整 seed 序列及输出可复现，同时避免不同目标时刻重复使用同一张
 初始 Gaussian 噪声图。

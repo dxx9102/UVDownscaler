@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, cast
 
 import lightning as L
 import pytest
 import torch
 from lightning.pytorch.callbacks import TQDMProgressBar
+from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -44,10 +45,13 @@ def test_trainer_uses_configured_logging_intervals(project_config: ProjectConfig
     project_config.training.log_every_n_steps = 13
     project_config.training.progress_bar_refresh_rate = 7
     trainer = _make_trainer(project_config, "deterministic")
+    trainer_attributes = cast(Any, trainer)
 
-    assert trainer.log_every_n_steps == 13
+    assert trainer_attributes.log_every_n_steps == 13
     progress_callbacks = [
-        callback for callback in trainer.callbacks if isinstance(callback, TQDMProgressBar)
+        callback
+        for callback in trainer_attributes.callbacks
+        if isinstance(callback, TQDMProgressBar)
     ]
     assert len(progress_callbacks) == 1
     assert progress_callbacks[0].refresh_rate == 7
@@ -449,9 +453,12 @@ def test_training_stage_optimizer_configuration_runs_with_lightning(
             x, target = batch
             return ((self.weight * x - target) ** 2).mean()
 
-        def configure_optimizers(self) -> dict[str, Any]:
-            return _optimizer_and_scheduler(
-                self, self.learning_rate, self.weight_decay, self.max_epochs
+        def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
+            return cast(
+                OptimizerLRSchedulerConfig,
+                _optimizer_and_scheduler(
+                    self, self.learning_rate, self.weight_decay, self.max_epochs
+                ),
             )
 
     dataset = TensorDataset(torch.ones(2, 1), torch.ones(2, 1))
@@ -549,13 +556,13 @@ def test_validation_metrics_synchronize_across_ranks(
     logged = {name: kwargs["value"] for name, kwargs in deterministic_calls}
     assert logged["val_direction_loss"] > 0
     assert logged["val_speed_loss"] > 0
-    assert float(logged["val_loss"].detach()) == pytest.approx(
-        float(
-            (
-                logged["val_base_loss"] + logged["val_direction_loss"] + logged["val_speed_loss"]
-            ).detach()
-        )
+    loss_value = logged["val_loss"]
+    assert isinstance(loss_value, torch.Tensor)
+    component_total = (
+        logged["val_base_loss"] + logged["val_direction_loss"] + logged["val_speed_loss"]
     )
+    assert isinstance(component_total, torch.Tensor)
+    assert float(loss_value.detach()) == pytest.approx(float(component_total.detach()))
     deterministic.on_validation_epoch_end()
     assert deterministic_calls[-1][0] == "val_normalized_rmse"
     assert deterministic_calls[-1][1]["sync_dist"] is False
@@ -595,7 +602,7 @@ def test_validation_rmse_pools_elements_across_batches(
             del time_features
             return inputs.new_zeros((inputs.shape[0], 4, *inputs.shape[-2:]))
 
-    module.model = ZeroResidual()
+    monkeypatch.setattr(module, "model", ZeroResidual())
     metrics: dict[str, torch.Tensor] = {}
     monkeypatch.setattr(
         module, "log", lambda name, value, **kwargs: metrics.setdefault(name, value)

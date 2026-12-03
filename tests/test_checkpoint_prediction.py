@@ -232,6 +232,21 @@ def test_test_evaluation_preloads_after_limit_and_logs_summary(
         limit=1,
     )
     assert result["samples"] == 1
+    assert set(result["baseline_metrics"]) == {"all", "land", "sea"}
+    month_key = str(np.datetime64(catalog.times_for_split("test")[0], "M"))
+    assert list(result["monthly"]) == [month_key]
+    assert result["monthly"][month_key]["samples"] == 1
+    assert set(result["monthly"][month_key]["baseline_metrics"]) == {
+        "all",
+        "land",
+        "sea",
+    }
+    first_sample = UVDownscalerDataset(catalog, "test", stats)[0]
+    baseline_error = first_sample["raw_baseline"].numpy() - first_sample["raw_target"].numpy()
+    expected_baseline_vector_rmse = np.sqrt(np.mean(np.sum(baseline_error**2, axis=0)))
+    assert result["baseline_metrics"]["all"]["vector_rmse"] == pytest.approx(
+        expected_baseline_vector_rmse
+    )
     assert len(calls) == 1
     assert calls[0] == catalog.times_for_split("test")[:1]
     assert "High-resolution target cache ready" in caplog.text
@@ -379,14 +394,20 @@ def test_diffusion_prediction_member_fields(
     target = UVDownscalerDataset(catalog, "val", stats)[0]["raw_target"].numpy()
     expected_spread = np.sqrt(member_wind.var(axis=0, ddof=0).sum(axis=1)).mean(axis=(-2, -1))[0]
     expected_skill = np.linalg.norm(prediction_mean - target, axis=0).mean()
-    metrics = evaluate_split(
+    evaluation_result = evaluate_split(
         project_config,
         stage="diffusion",
         checkpoint=str(checkpoint),
         split="val",
         device_request="cpu",
         limit=1,
-    )["metrics"]["all"]
+    )
+    metrics = evaluation_result["metrics"]["all"]
+    assert set(evaluation_result["baseline_metrics"]) == {"all", "land", "sea"}
+    assert "fair_crps" not in evaluation_result["baseline_metrics"]["all"]
+    month_key = str(np.datetime64(catalog.times_for_split("val")[0], "M"))
+    assert list(evaluation_result["monthly"]) == [month_key]
+    assert "fair_crps" in evaluation_result["monthly"][month_key]["metrics"]["all"]
     assert seed_calls == [7, 8, 7]
     assert metrics["spread"] == pytest.approx(expected_spread, rel=1e-6, abs=1e-6)
     assert metrics["spread_skill"] == pytest.approx(

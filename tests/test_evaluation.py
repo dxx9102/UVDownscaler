@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import math
+from typing import ClassVar
 
+import numpy as np
 import pytest
 import torch
 
+import uvdownscaler.evaluation as evaluation
+from uvdownscaler.config import ProjectConfig
 from uvdownscaler.evaluation import _RegionAccumulator
 
 
@@ -234,3 +238,148 @@ def test_spread_skill_correlation_is_one_for_increasing_paired_values() -> None:
         accumulator.add_ensemble(members, target, validity, prediction)
 
     assert accumulator.result(True)["spread_skill_correlation"] == pytest.approx(1.0)
+
+
+def test_evaluate_split_monthly_baseline_and_diffusion_accumulation(
+    project_config: ProjectConfig, monkeypatch
+) -> None:
+    times = [
+        "2024-01-15T00:00",
+        "2024-01-31T00:00",
+        "2024-02-01T00:00",
+        "2025-01-01T00:00",
+    ]
+    baseline_u = torch.tensor([1.0, 3.0, 5.0, 7.0])
+    prediction_u = baseline_u + 1.0
+    deltas = torch.tensor([0.5, 1.0, 1.5, 2.0])
+    masks = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]])
+
+    class SyntheticCatalog:
+        shape = (1, 2)
+        high_lat = torch.tensor([50.0]).numpy()
+        high_lon = torch.tensor([10.0, 11.0]).numpy()
+
+        def __init__(self, config):
+            del config
+
+        def times_for_split(self, split):
+            assert split == "val"
+            return [np.datetime64(value, "m") for value in times]
+
+    class SyntheticDataset:
+        def __init__(self, catalog, split, statistics):
+            del statistics
+            self.times = catalog.times_for_split(split)
+            self._files = None
+
+        def __len__(self):
+            return len(self.times)
+
+        def __getitem__(self, index):
+            return {
+                "mask": masks[index].view(1, 1, 2),
+                "raw_target": torch.zeros(2, 1, 2),
+                "raw_baseline": torch.tensor(
+                    [[[baseline_u[index], baseline_u[index]]], [[0.0, 0.0]]]
+                ),
+                "prediction": torch.tensor(
+                    [[[prediction_u[index], prediction_u[index]]], [[0.0, 0.0]]]
+                ),
+                "delta": deltas[index],
+            }
+
+    class SyntheticLoader:
+        def __init__(self, dataset, batch_size, shuffle, num_workers):
+            del shuffle, num_workers
+            self.dataset = dataset
+            self.batch_size = batch_size
+
+        def __iter__(self):
+            for start in range(0, len(self.dataset), self.batch_size):
+                values = [
+                    self.dataset[index]
+                    for index in range(start, min(start + self.batch_size, len(self.dataset)))
+                ]
+                yield {key: torch.stack([item[key] for item in values]) for key in values[0]}
+
+    seed_calls = []
+
+    class SyntheticInference:
+        seed = 100
+        members = 2
+        payload: ClassVar[dict[str, object]] = {
+            "grid": {
+                "shape": [1, 2],
+                "latitude": torch.tensor([50.0]),
+                "longitude": torch.tensor([10.0, 11.0]),
+            }
+        }
+        statistics = None
+
+        def __init__(self, stage, checkpoint, device, diffusion_values, config):
+            del stage, checkpoint, device, diffusion_values, config
+
+        def diffusion_ensemble(self, batch, *, seed):
+            seed_calls.append(seed)
+            prediction = batch["prediction"]
+            delta = batch["delta"].view(1, -1, 1, 1, 1)
+            members = torch.cat(
+                (prediction.unsqueeze(0) - delta, prediction.unsqueeze(0) + delta), dim=0
+            )
+            return members, prediction
+
+    config = project_config
+    config.diffusion.sampler_steps = 2
+    config.diffusion.ensemble_members = 2
+    config.diffusion.member_chunk_size = 1
+    config.diffusion.seed = 100
+    monkeypatch.setattr(evaluation, "NetCDFCatalog", SyntheticCatalog)
+    monkeypatch.setattr(evaluation, "UVDownscalerDataset", SyntheticDataset)
+    monkeypatch.setattr(evaluation, "WindInference", SyntheticInference)
+    monkeypatch.setattr(evaluation, "DataLoader", SyntheticLoader)
+    monkeypatch.setattr(evaluation, "inference_loader_batch_size", lambda config, stage: 3)
+
+    result = evaluation.evaluate_split(
+        config, stage="diffusion", checkpoint="unused", split="val", device_request="cpu"
+    )
+
+    assert seed_calls == [100, 101]
+    assert list(result["monthly"]) == ["2024-01", "2024-02", "2025-01"]
+    assert [result["monthly"][month]["samples"] for month in result["monthly"]] == [2, 1, 1]
+    assert result["baseline_metrics"]["all"]["vector_rmse"] == pytest.approx(math.sqrt(21.0))
+    assert result["monthly"]["2024-01"]["baseline_metrics"]["all"]["vector_rmse"] == pytest.approx(
+        math.sqrt(5.0)
+    )
+    assert result["baseline_metrics"]["land"]["vector_rmse"] == pytest.approx(math.sqrt(15.0))
+    assert result["baseline_metrics"]["sea"]["vector_rmse"] == pytest.approx(math.sqrt(27.0))
+    assert result["monthly"]["2024-02"]["baseline_metrics"]["sea"] == {}
+    assert result["monthly"]["2025-01"]["baseline_metrics"]["land"] == {}
+    assert result["metrics"]["all"]["vector_rmse"] == pytest.approx(math.sqrt(30.0))
+    assert result["metrics"]["land"]["vector_rmse"] == pytest.approx(math.sqrt(23.0))
+    assert result["metrics"]["sea"]["vector_rmse"] == pytest.approx(math.sqrt(37.0))
+    assert result["monthly"]["2024-01"]["metrics"]["all"]["vector_rmse"] == pytest.approx(
+        math.sqrt(10.0)
+    )
+    assert result["monthly"]["2024-02"]["metrics"]["land"]["vector_rmse"] == pytest.approx(6.0)
+    assert result["monthly"]["2024-02"]["metrics"]["sea"] == {}
+    assert result["metrics"]["all"]["wind_direction_mae_deg"] is None
+    assert result["monthly"]["2024-02"]["metrics"]["all"]["wind_direction_mae_deg"] is None
+    assert result["metrics"]["all"]["fair_crps"] == pytest.approx(1.875)
+    assert result["monthly"]["2024-01"]["metrics"]["all"]["fair_crps"] == pytest.approx(1.125)
+    assert result["monthly"]["2024-02"]["metrics"]["all"]["spread"] == pytest.approx(
+        math.sqrt(2.0) * 1.5
+    )
+    assert result["monthly"]["2025-01"]["metrics"]["all"]["spread_skill"] == pytest.approx(
+        math.sqrt(2.0) / 4.0
+    )
+    assert result["metrics"]["all"]["spread_skill_correlation"] == pytest.approx(1.0)
+    assert result["monthly"]["2024-01"]["metrics"]["all"][
+        "spread_skill_correlation"
+    ] == pytest.approx(1.0)
+    assert "fair_crps" not in result["baseline_metrics"]["all"]
+
+    limited = evaluation.evaluate_split(
+        config, stage="diffusion", checkpoint="unused", split="val", device_request="cpu", limit=3
+    )
+    assert list(limited["monthly"]) == ["2024-01", "2024-02"]
+    assert limited["samples"] == 3
