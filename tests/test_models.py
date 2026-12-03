@@ -536,13 +536,13 @@ def test_validation_metrics_synchronize_across_ranks(
         return original_component_loss(prediction, target, validity, gradient_weight)
 
     monkeypatch.setattr(deterministic_models, "wind_component_loss", capture_component_loss)
+    deterministic.on_validation_epoch_start()
     deterministic.validation_step(batch, 0)
     assert {name for name, _ in deterministic_calls} == {
         "val_loss",
         "val_base_loss",
         "val_direction_loss",
         "val_speed_loss",
-        "val_normalized_rmse",
     }
     assert all(kwargs.get("sync_dist") is True for _, kwargs in deterministic_calls)
     assert gradient_weights == [0.0, 0.0]
@@ -556,6 +556,12 @@ def test_validation_metrics_synchronize_across_ranks(
             ).detach()
         )
     )
+    deterministic.on_validation_epoch_end()
+    assert deterministic_calls[-1][0] == "val_normalized_rmse"
+    assert deterministic_calls[-1][1]["sync_dist"] is False
+    deterministic.on_validation_epoch_start()
+    with pytest.raises(RuntimeError, match="Validation epoch produced no normalized wind elements"):
+        deterministic.on_validation_epoch_end()
 
     diffusion = DiffusionLightningModule(
         project_config,
@@ -573,6 +579,37 @@ def test_validation_metrics_synchronize_across_ranks(
     diffusion.validation_step(batch, 0)
     assert [name for name, _ in diffusion_calls] == ["val_loss"]
     assert diffusion_calls[0][1].get("sync_dist") is True
+
+
+def test_validation_rmse_pools_elements_across_batches(
+    project_config: ProjectConfig, monkeypatch
+) -> None:
+    catalog = NetCDFCatalog(project_config)
+    statistics = compute_training_statistics(catalog)
+    dataset = UVDownscalerDataset(catalog, "train", statistics)
+    batch = torch.utils.data.default_collate([dataset[0], dataset[1]])
+    module = DeterministicLightningModule(project_config, statistics)
+
+    class ZeroResidual(torch.nn.Module):
+        def forward(self, inputs: torch.Tensor, time_features: torch.Tensor) -> torch.Tensor:
+            del time_features
+            return inputs.new_zeros((inputs.shape[0], 4, *inputs.shape[-2:]))
+
+    module.model = ZeroResidual()
+    metrics: dict[str, torch.Tensor] = {}
+    monkeypatch.setattr(
+        module, "log", lambda name, value, **kwargs: metrics.setdefault(name, value)
+    )
+    module.on_validation_epoch_start()
+    module.validation_step({key: value[:1] for key, value in batch.items()}, 0)
+    module.validation_step(batch, 1)
+    first_error = (batch["baseline"][:1] - batch["target"][:1]).double()
+    second_error = (batch["baseline"][1:] - batch["target"][1:]).double()
+    expected = torch.sqrt(
+        (2 * first_error.square().sum() + second_error.square().sum()) / (3 * first_error.numel())
+    )
+    module.on_validation_epoch_end()
+    torch.testing.assert_close(metrics["val_normalized_rmse"], expected.to(module.device))
 
 
 def test_diffusion_data_module_uses_independent_batch_size(

@@ -140,6 +140,8 @@ class DeterministicLightningModule(L.LightningModule):
             dropout=config.model.dropout,
             time_embedding_dim=config.model.time_embedding_dim,
         )
+        self._validation_squared_error = 0.0
+        self._validation_element_count = 0
         self.save_hyperparameters(ignore=["statistics"])
 
     def _model_input(self, batch: dict[str, Tensor]) -> Tensor:
@@ -203,7 +205,9 @@ class DeterministicLightningModule(L.LightningModule):
             gradient_weight=0.0,
             normalized_prediction=prediction,
         )
-        normalized_rmse = torch.sqrt(((prediction - batch["target"]) ** 2).mean())
+        normalized_error = prediction.detach().double() - batch["target"].detach().double()
+        self._validation_squared_error += float(normalized_error.square().sum().item())
+        self._validation_element_count += normalized_error.numel()
         batch_size = batch["mask"].shape[0]
         self.log(
             "val_loss",
@@ -230,13 +234,24 @@ class DeterministicLightningModule(L.LightningModule):
             batch_size=batch_size,
             sync_dist=True,
         )
-        self.log(
-            "val_normalized_rmse",
-            normalized_rmse,
-            batch_size=batch_size,
-            sync_dist=True,
-        )
         return breakdown.total
+
+    def on_validation_epoch_start(self) -> None:
+        self._validation_squared_error = 0.0
+        self._validation_element_count = 0
+
+    def on_validation_epoch_end(self) -> None:
+        totals = torch.tensor(
+            [self._validation_squared_error, self._validation_element_count],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(totals, op=torch.distributed.ReduceOp.SUM)
+        if totals[1].item() == 0:
+            raise RuntimeError("Validation epoch produced no normalized wind elements.")
+        normalized_rmse = torch.sqrt(totals[0] / totals[1])
+        self.log("val_normalized_rmse", normalized_rmse, sync_dist=False)
 
     def configure_optimizers(self) -> Any:
         return _optimizer_and_scheduler(

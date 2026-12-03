@@ -27,17 +27,17 @@ from uvdownscaler.inference import (
 @dataclass
 class _RegionAccumulator:
     count: int = 0
+    cell_count: int = 0
     absolute_error: float = 0.0
-    squared_error: float = 0.0
-    bias: float = 0.0
+    vector_squared_error: float = 0.0
+    u_bias: float = 0.0
+    v_bias: float = 0.0
     wind_squared_error: float = 0.0
     wind_direction_absolute_error: float = 0.0
     wind_direction_squared_error: float = 0.0
     wind_direction_count: int = 0
-    crps: float = 0.0
-    crps_count: int = 0
-    spread: float = 0.0
-    skill: float = 0.0
+    fair_crps: float = 0.0
+    fair_crps_count: int = 0
     spread_skill_count: int = 0
     spread_sum: float = 0.0
     skill_sum: float = 0.0
@@ -58,20 +58,21 @@ class _RegionAccumulator:
             return
         error = prediction - target
         self.count += count
+        self.cell_count += int(validity.sum().item())
         self.absolute_error += float((error.abs() * valid).sum().item())
-        self.squared_error += float((error.square() * valid).sum().item())
-        self.bias += float((error * valid).sum().item())
+        self.vector_squared_error += float(
+            (error.square().sum(dim=1, keepdim=True) * validity).sum().item()
+        )
+        self.u_bias += float((error[:, 0:1] * validity).sum().item())
+        self.v_bias += float((error[:, 1:2] * validity).sum().item())
         wind_error = torch.linalg.vector_norm(
             prediction, dim=1, keepdim=True
         ) - torch.linalg.vector_norm(target, dim=1, keepdim=True)
         self.wind_squared_error += float((wind_error.square() * validity).sum().item())
 
-        prediction_speed = torch.linalg.vector_norm(prediction, dim=1, keepdim=True)
         target_speed = torch.linalg.vector_norm(target, dim=1, keepdim=True)
-        direction_valid = (
-            (validity.expand_as(prediction_speed) > 0.5)
-            & (prediction_speed >= wind_direction_min_speed)
-            & (target_speed >= wind_direction_min_speed)
+        direction_valid = (validity.expand_as(target_speed) > 0.5) & (
+            target_speed >= wind_direction_min_speed
         )
         prediction_angle = torch.atan2(prediction[:, 1:2], prediction[:, 0:1])
         target_angle = torch.atan2(target[:, 1:2], target[:, 0:1])
@@ -99,22 +100,22 @@ class _RegionAccumulator:
         pairwise_sum = (sorted_members * (2.0 * rank - member_count + 1.0)).sum(dim=0)
         point_crps = point_crps - pairwise_sum / (member_count * (member_count - 1.0))
         crps_count = int(valid.sum().item())
-        self.crps += float((point_crps * valid).sum().item())
-        self.crps_count += crps_count
+        self.fair_crps += float((point_crps * valid).sum().item())
+        self.fair_crps_count += crps_count
 
-        ensemble_variance = members.var(dim=0, unbiased=False).mean(dim=1, keepdim=True)
+        ensemble_variance = members.var(dim=0, unbiased=False).sum(dim=1, keepdim=True)
         point_spread = torch.sqrt(ensemble_variance.clamp_min(0.0))
         point_skill = torch.linalg.vector_norm(prediction - target, dim=1, keepdim=True)
         valid_skill = validity.expand_as(point_skill)
         count = int(valid_skill.sum().item())
         if count == 0:
             return
-        spread_values = (point_spread * valid_skill).sum(dim=(1, 2, 3)) / valid_skill.sum(
-            dim=(1, 2, 3)
-        )
-        skill_values = (point_skill * valid_skill).sum(dim=(1, 2, 3)) / valid_skill.sum(
-            dim=(1, 2, 3)
-        )
+        spread_values = (
+            (point_spread * valid_skill).sum(dim=(1, 2, 3)) / valid_skill.sum(dim=(1, 2, 3))
+        ).double()
+        skill_values = (
+            (point_skill * valid_skill).sum(dim=(1, 2, 3)) / valid_skill.sum(dim=(1, 2, 3))
+        ).double()
         self.spread_skill_count += int(spread_values.numel())
         self.spread_sum += float(spread_values.sum().item())
         self.skill_sum += float(skill_values.sum().item())
@@ -126,10 +127,11 @@ class _RegionAccumulator:
         if self.count == 0:
             return {}
         result = {
-            "rmse": math.sqrt(self.squared_error / self.count),
+            "vector_rmse": math.sqrt(self.vector_squared_error / self.cell_count),
             "mae": self.absolute_error / self.count,
-            "bias": self.bias / self.count,
-            "wind_speed_rmse": math.sqrt(self.wind_squared_error / (self.count / 2.0)),
+            "u_bias": self.u_bias / self.cell_count,
+            "v_bias": self.v_bias / self.cell_count,
+            "wind_speed_rmse": math.sqrt(self.wind_squared_error / self.cell_count),
             "wind_direction_mae_deg": (
                 math.degrees(self.wind_direction_absolute_error / self.wind_direction_count)
                 if self.wind_direction_count
@@ -143,20 +145,31 @@ class _RegionAccumulator:
                 else None
             ),
         }
-        if ensemble and self.crps_count:
-            result["crps"] = self.crps / self.crps_count
+        if ensemble and self.fair_crps_count:
+            result["fair_crps"] = self.fair_crps / self.fair_crps_count
             mean_spread = self.spread_sum / self.spread_skill_count
             mean_skill = self.skill_sum / self.spread_skill_count
             result["spread"] = mean_spread
-            result["spread_skill"] = mean_spread / mean_skill if mean_skill > 0 else 0.0
+            result["spread_skill"] = mean_spread / mean_skill if mean_skill > 0 else None
             covariance = (
                 self.spread_skill_product / self.spread_skill_count - mean_spread * mean_skill
             )
             variance_spread = self.spread_square_sum / self.spread_skill_count - mean_spread**2
             variance_skill = self.skill_square_sum / self.spread_skill_count - mean_skill**2
+            spread_second_moment = self.spread_square_sum / self.spread_skill_count
+            skill_second_moment = self.skill_square_sum / self.spread_skill_count
+            spread_tolerance = 1e-12 * max(abs(spread_second_moment), mean_spread**2)
+            skill_tolerance = 1e-12 * max(abs(skill_second_moment), mean_skill**2)
+            if math.isclose(variance_spread, 0.0, rel_tol=0.0, abs_tol=spread_tolerance):
+                variance_spread = 0.0
+            if math.isclose(variance_skill, 0.0, rel_tol=0.0, abs_tol=skill_tolerance):
+                variance_skill = 0.0
             denominator = math.sqrt(max(variance_spread * variance_skill, 0.0))
+            correlation = covariance / denominator if denominator > 0 else None
+            if self.spread_skill_count < 2:
+                correlation = None
             result["spread_skill_correlation"] = (
-                covariance / denominator if denominator > 0 else 0.0
+                max(-1.0, min(1.0, correlation)) if correlation is not None else None
             )
         return result
 

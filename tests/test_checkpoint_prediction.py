@@ -377,7 +377,7 @@ def test_diffusion_prediction_member_fields(
         member_wind = np.stack((dataset.u10_member.values, dataset.v10_member.values), axis=2)
 
     target = UVDownscalerDataset(catalog, "val", stats)[0]["raw_target"].numpy()
-    expected_spread = np.sqrt(member_wind.var(axis=0, ddof=0).mean(axis=1)).mean(axis=(-2, -1))[0]
+    expected_spread = np.sqrt(member_wind.var(axis=0, ddof=0).sum(axis=1)).mean(axis=(-2, -1))[0]
     expected_skill = np.linalg.norm(prediction_mean - target, axis=0).mean()
     metrics = evaluate_split(
         project_config,
