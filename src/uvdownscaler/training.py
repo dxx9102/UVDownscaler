@@ -142,6 +142,8 @@ class DeterministicLightningModule(L.LightningModule):
         )
         self._validation_squared_error = 0.0
         self._validation_element_count = 0
+        self._validation_vector_squared_error = {"all": 0.0, "land": 0.0, "sea": 0.0}
+        self._validation_vector_cell_count = {"all": 0.0, "land": 0.0, "sea": 0.0}
         self.save_hyperparameters(ignore=["statistics"])
 
     def _model_input(self, batch: dict[str, Tensor]) -> Tensor:
@@ -156,7 +158,8 @@ class DeterministicLightningModule(L.LightningModule):
         normalized_prediction: Tensor | None = None,
     ) -> DeterministicLossBreakdown:
         use_physical_losses = (
-            self.config.deterministic.direction_loss_weight > 0
+            self.config.deterministic.vector_loss_weight > 0
+            or self.config.deterministic.direction_loss_weight > 0
             or self.config.deterministic.speed_loss_weight > 0
         )
         physical_prediction = None
@@ -171,9 +174,14 @@ class DeterministicLightningModule(L.LightningModule):
             batch["target"] - batch["baseline"],
             batch["mask"],
             gradient_weight=gradient_weight,
+            vector_loss_weight=self.config.deterministic.vector_loss_weight,
             direction_loss_weight=self.config.deterministic.direction_loss_weight,
             speed_loss_weight=self.config.deterministic.speed_loss_weight,
             direction_min_speed_mps=self.config.deterministic.direction_min_speed_mps,
+            vector_scale_mps=math.hypot(
+                self.statistics.target_wind.u_std,
+                self.statistics.target_wind.v_std,
+            ),
             physical_prediction=physical_prediction,
             physical_target=batch["raw_target"] if use_physical_losses else None,
         )
@@ -191,6 +199,7 @@ class DeterministicLightningModule(L.LightningModule):
         self.log("train_land_loss", breakdown.land, batch_size=batch_size)
         self.log("train_sea_loss", breakdown.sea, batch_size=batch_size)
         self.log("train_base_loss", breakdown.base, batch_size=batch_size)
+        self.log("train_vector_loss", breakdown.vector, batch_size=batch_size)
         self.log("train_direction_loss", breakdown.direction, batch_size=batch_size)
         self.log("train_speed_loss", breakdown.speed, batch_size=batch_size)
         return breakdown.total
@@ -208,6 +217,21 @@ class DeterministicLightningModule(L.LightningModule):
         normalized_error = prediction.detach().double() - batch["target"].detach().double()
         self._validation_squared_error += float(normalized_error.square().sum().item())
         self._validation_element_count += normalized_error.numel()
+        physical_prediction = unnormalize_wind(prediction.detach(), self.statistics)
+        physical_error = physical_prediction.double() - batch["raw_target"].detach().double()
+        squared_vector_error = physical_error.square().sum(dim=1, keepdim=True)
+        land_valid = (batch["mask"][:, :1] > 0.5).to(squared_vector_error.dtype)
+        sea_valid = 1.0 - land_valid
+        all_valid = torch.ones_like(land_valid)
+        for region, validity in (
+            ("all", all_valid),
+            ("land", land_valid),
+            ("sea", sea_valid),
+        ):
+            self._validation_vector_squared_error[region] += float(
+                (squared_vector_error * validity).sum().item()
+            )
+            self._validation_vector_cell_count[region] += float(validity.sum().item())
         batch_size = batch["mask"].shape[0]
         self.log(
             "val_loss",
@@ -219,6 +243,12 @@ class DeterministicLightningModule(L.LightningModule):
         self.log(
             "val_base_loss",
             breakdown.base,
+            batch_size=batch_size,
+            sync_dist=True,
+        )
+        self.log(
+            "val_vector_loss",
+            breakdown.vector,
             batch_size=batch_size,
             sync_dist=True,
         )
@@ -239,10 +269,21 @@ class DeterministicLightningModule(L.LightningModule):
     def on_validation_epoch_start(self) -> None:
         self._validation_squared_error = 0.0
         self._validation_element_count = 0
+        self._validation_vector_squared_error = {"all": 0.0, "land": 0.0, "sea": 0.0}
+        self._validation_vector_cell_count = {"all": 0.0, "land": 0.0, "sea": 0.0}
 
     def on_validation_epoch_end(self) -> None:
         totals = torch.tensor(
-            [self._validation_squared_error, self._validation_element_count],
+            [
+                self._validation_squared_error,
+                self._validation_element_count,
+                self._validation_vector_squared_error["all"],
+                self._validation_vector_squared_error["land"],
+                self._validation_vector_squared_error["sea"],
+                self._validation_vector_cell_count["all"],
+                self._validation_vector_cell_count["land"],
+                self._validation_vector_cell_count["sea"],
+            ],
             dtype=torch.float64,
             device=self.device,
         )
@@ -250,7 +291,15 @@ class DeterministicLightningModule(L.LightningModule):
             torch.distributed.all_reduce(totals, op=torch.distributed.ReduceOp.SUM)
         if totals[1].item() == 0:
             raise RuntimeError("Validation epoch produced no normalized wind elements.")
+        if (totals[5:8] == 0).any():
+            raise RuntimeError("Validation epoch produced no vector-error cells for all/land/sea.")
         normalized_rmse = torch.sqrt(totals[0] / totals[1])
+        all_vector_rmse = torch.sqrt(totals[2] / totals[5])
+        land_vector_rmse = torch.sqrt(totals[3] / totals[6])
+        sea_vector_rmse = torch.sqrt(totals[4] / totals[7])
+        self.log("val_vector_rmse", all_vector_rmse, prog_bar=True, sync_dist=False)
+        self.log("val_land_vector_rmse", land_vector_rmse, sync_dist=False)
+        self.log("val_sea_vector_rmse", sea_vector_rmse, sync_dist=False)
         self.log("val_normalized_rmse", normalized_rmse, sync_dist=False)
 
     def configure_optimizers(self) -> Any:
@@ -455,9 +504,10 @@ def _make_trainer(config: ProjectConfig, stage: Literal["deterministic", "diffus
         )
     checkpoint_dir = Path(config.training.checkpoint_dir) / stage
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    monitor = "val_vector_rmse" if stage == "deterministic" else "val_loss"
     callbacks = [
         EarlyStopping(
-            monitor="val_loss",
+            monitor=monitor,
             patience=(
                 config.deterministic.early_stopping_patience
                 if stage == "deterministic"
@@ -467,8 +517,8 @@ def _make_trainer(config: ProjectConfig, stage: Literal["deterministic", "diffus
         ),
         ModelCheckpoint(
             dirpath=checkpoint_dir,
-            filename=f"{stage}-best-{{epoch:03d}}-{{val_loss:.5f}}",
-            monitor="val_loss",
+            filename=f"{stage}-best-{{epoch:03d}}-{{{monitor}:.5f}}",
+            monitor=monitor,
             mode="min",
             save_top_k=1,
             save_last=True,

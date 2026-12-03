@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -264,6 +265,22 @@ def wind_speed_loss(prediction: Tensor, target: Tensor, validity: Tensor) -> Ten
     return (pointwise * valid).sum() / valid.sum().clamp_min(1.0)
 
 
+def wind_vector_loss(
+    prediction: Tensor,
+    target: Tensor,
+    validity: Tensor,
+    scale_mps: float,
+) -> Tensor:
+    """Return dimensionless masked squared-vector error for physical winds."""
+
+    if not math.isfinite(scale_mps) or scale_mps <= 0:
+        raise ValueError("Vector loss scale_mps must be finite and positive.")
+    valid = validity.expand_as(prediction)
+    squared_error = (prediction - target).square() * valid
+    cell_count = valid[:, :1].sum().clamp_min(1.0)
+    return squared_error.sum() / (cell_count * scale_mps**2)
+
+
 def wind_direction_loss(
     prediction: Tensor,
     target: Tensor,
@@ -297,6 +314,7 @@ class DeterministicLossBreakdown:
     land: Tensor
     sea: Tensor
     base: Tensor
+    vector: Tensor
     direction: Tensor
     speed: Tensor
 
@@ -307,9 +325,11 @@ def deterministic_loss_breakdown(
     mask: Tensor,
     *,
     gradient_weight: float = 0.1,
+    vector_loss_weight: float = 0.0,
     direction_loss_weight: float = 0.0,
     speed_loss_weight: float = 0.0,
     direction_min_speed_mps: float = 0.5,
+    vector_scale_mps: float | None = None,
     physical_prediction: Tensor | None = None,
     physical_target: Tensor | None = None,
 ) -> DeterministicLossBreakdown:
@@ -324,13 +344,30 @@ def deterministic_loss_breakdown(
         residual_prediction[:, 2:], residual_target, sea_valid, gradient_weight
     )
     zero = land_base.new_zeros(())
+    land_vector = zero
+    sea_vector = zero
     land_direction = zero
     sea_direction = zero
     land_speed = zero
     sea_speed = zero
-    if direction_loss_weight > 0 or speed_loss_weight > 0:
+    if vector_loss_weight > 0 or direction_loss_weight > 0 or speed_loss_weight > 0:
         if physical_prediction is None or physical_target is None:
             raise ValueError("Physical prediction and target are required for physical losses.")
+        if vector_loss_weight > 0:
+            if vector_scale_mps is None:
+                raise ValueError("Vector loss scale_mps is required when vector loss is enabled.")
+            land_vector = wind_vector_loss(
+                physical_prediction,
+                physical_target,
+                land_valid,
+                vector_scale_mps,
+            )
+            sea_vector = wind_vector_loss(
+                physical_prediction,
+                physical_target,
+                sea_valid,
+                vector_scale_mps,
+            )
         if direction_loss_weight > 0:
             land_direction = wind_direction_loss(
                 physical_prediction,
@@ -347,17 +384,34 @@ def deterministic_loss_breakdown(
         if speed_loss_weight > 0:
             land_speed = wind_speed_loss(physical_prediction, physical_target, land_valid)
             sea_speed = wind_speed_loss(physical_prediction, physical_target, sea_valid)
-    land_loss = land_base + direction_loss_weight * land_direction + speed_loss_weight * land_speed
-    sea_loss = sea_base + direction_loss_weight * sea_direction + speed_loss_weight * sea_speed
+    land_loss = (
+        land_base
+        + vector_loss_weight * land_vector
+        + direction_loss_weight * land_direction
+        + speed_loss_weight * land_speed
+    )
+    sea_loss = (
+        sea_base
+        + vector_loss_weight * sea_vector
+        + direction_loss_weight * sea_direction
+        + speed_loss_weight * sea_speed
+    )
     base_loss = 0.5 * (land_base + sea_base)
+    vector_loss = 0.5 * (land_vector + sea_vector)
     direction_loss = 0.5 * (land_direction + sea_direction)
     speed_loss = 0.5 * (land_speed + sea_speed)
-    total = base_loss + direction_loss_weight * direction_loss + speed_loss_weight * speed_loss
+    total = (
+        base_loss
+        + vector_loss_weight * vector_loss
+        + direction_loss_weight * direction_loss
+        + speed_loss_weight * speed_loss
+    )
     return DeterministicLossBreakdown(
         total=total,
         land=land_loss,
         sea=sea_loss,
         base=base_loss,
+        vector=vector_loss_weight * vector_loss,
         direction=direction_loss_weight * direction_loss,
         speed=speed_loss_weight * speed_loss,
     )
@@ -369,9 +423,11 @@ def deterministic_loss(
     mask: Tensor,
     *,
     gradient_weight: float = 0.1,
+    vector_loss_weight: float = 0.0,
     direction_loss_weight: float = 0.0,
     speed_loss_weight: float = 0.0,
     direction_min_speed_mps: float = 0.5,
+    vector_scale_mps: float | None = None,
     physical_prediction: Tensor | None = None,
     physical_target: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -382,9 +438,11 @@ def deterministic_loss(
         residual_target,
         mask,
         gradient_weight=gradient_weight,
+        vector_loss_weight=vector_loss_weight,
         direction_loss_weight=direction_loss_weight,
         speed_loss_weight=speed_loss_weight,
         direction_min_speed_mps=direction_min_speed_mps,
+        vector_scale_mps=vector_scale_mps,
         physical_prediction=physical_prediction,
         physical_target=physical_target,
     )

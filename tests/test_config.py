@@ -103,6 +103,7 @@ def test_wind_direction_speed_threshold_validation(project_config: ProjectConfig
 def test_deterministic_physical_loss_defaults_and_loading(tmp_path: Path) -> None:
     default_config = ProjectConfig()
     assert isinstance(default_config.deterministic, DeterministicConfig)
+    assert default_config.deterministic.vector_loss_weight == 0.1
     assert default_config.deterministic.direction_loss_weight == 0.0
     assert default_config.deterministic.speed_loss_weight == 0.0
     assert default_config.deterministic.direction_min_speed_mps == 0.5
@@ -112,18 +113,21 @@ def test_deterministic_physical_loss_defaults_and_loading(tmp_path: Path) -> Non
     yaml_path.write_text(
         "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
         "deterministic:\n"
+        "  vector_loss_weight: 0.02\n"
         "  direction_loss_weight: 0.03\n"
         "  speed_loss_weight: 0.04\n"
         "  direction_min_speed_mps: 0.75\n",
         encoding="utf-8",
     )
     loaded = load_config(yaml_path, environ={"UVDOWNSCALER_DATA_ROOT": "/tmp/data"})
+    assert loaded.deterministic.vector_loss_weight == 0.02
     assert loaded.deterministic.direction_loss_weight == 0.03
     assert loaded.deterministic.speed_loss_weight == 0.04
     assert loaded.deterministic.direction_min_speed_mps == 0.75
 
     overrides = _parse_overrides(
         [
+            "deterministic.vector_loss_weight=0.06",
             "deterministic.direction_loss_weight=0.05",
             "deterministic.speed_loss_weight=0.1",
             "deterministic.direction_min_speed_mps=0.8",
@@ -134,14 +138,30 @@ def test_deterministic_physical_loss_defaults_and_loading(tmp_path: Path) -> Non
         environ={"UVDOWNSCALER_DATA_ROOT": "/tmp/data"},
         overrides=overrides,
     )
+    assert overridden.deterministic.vector_loss_weight == 0.06
     assert overridden.deterministic.direction_loss_weight == 0.05
     assert overridden.deterministic.speed_loss_weight == 0.1
     assert overridden.deterministic.direction_min_speed_mps == 0.8
 
 
+def test_deterministic_config_reads_legacy_missing_vector_loss_weight() -> None:
+    legacy_config = DeterministicConfig()
+    del legacy_config.vector_loss_weight
+
+    assert legacy_config.vector_loss_weight == 0.1
+    legacy_config_with_missing_field = cast(Any, legacy_config)
+    with pytest.raises(AttributeError, match="missing_field"):
+        _ = legacy_config_with_missing_field.missing_field
+
+
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     [
+        ("vector_loss_weight", -0.1, "vector_loss_weight"),
+        ("vector_loss_weight", float("inf"), "vector_loss_weight"),
+        ("vector_loss_weight", float("nan"), "vector_loss_weight"),
+        ("vector_loss_weight", "0.1", "vector_loss_weight"),
+        ("vector_loss_weight", True, "vector_loss_weight"),
         ("direction_loss_weight", -0.1, "direction_loss_weight"),
         ("direction_loss_weight", float("inf"), "direction_loss_weight"),
         ("speed_loss_weight", -0.1, "speed_loss_weight"),

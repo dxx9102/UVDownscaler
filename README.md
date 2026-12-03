@@ -196,6 +196,12 @@ uvdownscaler train \
 空间计算：先将按海陆掩码选择的确定性残差加回 baseline，再用训练统计量反归一化；
 真值使用未归一化的 `raw_target`。
 
+- `deterministic.vector_loss_weight`：物理空间向量平方误差项 `V_k` 的权重，默认
+  `0.1`。记区域内有效格点数为 `N_k`，且
+  `d_k=sum_valid((u_pred-u_true)^2+(v_pred-v_true)^2)`，训练统计给出的特征风速尺度为
+  `scale_mps=sqrt(u_std^2+v_std^2)`，则 `V_k=d_k/(N_k*scale_mps^2)`。单格点同时包含
+  `u/v` 两个分量，但 `N_k` 只计一次格点数；该损失无因次，并直接对齐物理
+  `vector_rmse` 的平方误差定义。
 - `deterministic.speed_loss_weight`：风速损失 `S_k` 的权重。`S_k` 是预测与真值风速
   向量范数之间的 masked PyTorch SmoothL1 损失，默认 `beta=1`。
 - `deterministic.direction_loss_weight`：方向损失 `D_k` 的权重。方向使用
@@ -206,34 +212,44 @@ uvdownscaler train \
   `0.5 m s-1`，与 `evaluation.wind_direction_min_speed` 分开配置。仅按真值风速筛选，
   不按预测风速筛选；没有有效格点时方向损失为可反传的 0。
 
-每个区域使用 `L_k=B_k+direction_loss_weight*D_k+speed_loss_weight*S_k`，总损失为
-`0.5*(L_land+L_sea)`。验证使用相同的已配置物理项，但不加入水平梯度项；`val_loss`
-仍用于早停和最佳 checkpoint 监控。TensorBoard 分别记录 `train_base_loss`、
-`train_direction_loss`、`train_speed_loss` 以及对应的 `val_*` 分项。
+每个区域使用
+`L_k=B_k+vector_loss_weight*V_k+direction_loss_weight*D_k+speed_loss_weight*S_k`，
+总损失为 `0.5*(L_land+L_sea)`。向量项在 `land` 和 `sea` 区域分别用各自的格点数计算，
+不会把区域大小隐含成不同样本权重。验证使用相同的已配置损失项，但不加入水平梯度项。
 
-两个新增权重默认均为 `0.0`，因此默认行为保持为基础损失主导。可通过现有 `--set`
-启用作为初始对照：
+`vector_loss_weight` 必须有限且非负；方向、速度权重保持原有兼容语义。默认方向、速度
+权重均为 `0.0`，向量权重为 `0.1`。可通过现有 CLI 参数 `--config`、`--data-root`、
+`--stage` 和 `--set` 控制训练：
 
 ```bash
 uvdownscaler train \
   --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
   --stage deterministic \
+  --set deterministic.vector_loss_weight=0.1 \
   --set deterministic.direction_loss_weight=0.05 \
   --set deterministic.speed_loss_weight=0.1
 ```
 
-上述示例权重只是进行对照实验的起点，不是已验证的最优值；本项目不据此声称精度提升。
+上述方向、速度权重只是进行对照实验的起点，不是已验证的最优值；本项目不据此声称
+精度提升。TensorBoard/Lightning 记录 `train_base_loss`、`train_vector_loss`、
+`train_direction_loss`、`train_speed_loss` 及对应的 `val_*` 分项。验证 epoch 结束还会
+汇总 `val_vector_rmse`、`val_land_vector_rmse`、`val_sea_vector_rmse`，单位为 `m s-1`；
+它们先累计平方误差和与有效格点数，再在 DDP 中 `all_reduce` 后开方，不是 batch RMSE
+的算术平均。`val_normalized_rmse` 保留为归一化空间诊断日志。
 
 训练器使用 AdamW、余弦学习率、早停和 top-1/last checkpoint。结束时生成
 `outputs/checkpoints/deterministic.ckpt` 便携 bundle，包含权重、完整配置、训练统计、
 通道顺序、网格、时间特征版本与顺序以及时间约定。便携 bundle 使用 schema 2；schema 1
-旧 checkpoint 不包含时间 FiLM 契约，会明确报不兼容并需要重新训练。Lightning 的
-epoch checkpoint 可用于断点恢复：
+旧 checkpoint 不包含时间 FiLM 契约，会明确报不兼容并需要重新训练。确定性阶段的
+EarlyStopping 和最佳 checkpoint 都监控物理 `val_vector_rmse`（`mode=min`），文件名格式为
+`deterministic-best-{epoch:03d}-{val_vector_rmse:.5f}.ckpt`；扩散阶段继续监控
+`val_loss`。最终便携 bundle 从同一最佳 checkpoint 恢复权重，因此最佳 checkpoint、
+早停和最终选模使用同一物理指标。Lightning epoch checkpoint 可用于断点恢复：
 
 ```bash
 uvdownscaler train \
   --config configs/default.yaml --stage deterministic \
-  --resume outputs/checkpoints/deterministic/deterministic-best-epoch=003-val_loss=0.12345.ckpt
+  --resume outputs/checkpoints/deterministic/deterministic-best-epoch=003-val_vector_rmse=1.23456.ckpt
 ```
 
 ## 阶段二：扩散训练

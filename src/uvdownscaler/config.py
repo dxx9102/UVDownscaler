@@ -15,6 +15,7 @@ import yaml
 from uvdownscaler.errors import ConfigurationError
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_DEFAULT_VECTOR_LOSS_WEIGHT = 0.1
 _T = TypeVar("_T")
 
 
@@ -74,9 +75,17 @@ class TrainingStageConfig:
 class DeterministicConfig(TrainingStageConfig):
     """Stage-one optimization and optional physical wind losses."""
 
+    vector_loss_weight: float = _DEFAULT_VECTOR_LOSS_WEIGHT
     direction_loss_weight: float = 0.0
     speed_loss_weight: float = 0.0
     direction_min_speed_mps: float = 0.5
+
+    def __getattr__(self, name: str) -> Any:
+        """Read the vector-loss default from pre-field Lightning checkpoints."""
+
+        if name == "vector_loss_weight":
+            return _DEFAULT_VECTOR_LOSS_WEIGHT
+        raise AttributeError(f"{type(self).__name__} object has no attribute {name!r}")
 
 
 @dataclass(slots=True)
@@ -260,6 +269,16 @@ def validate_config(config: ProjectConfig) -> None:
         value = getattr(config.training, name)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ConfigurationError(f"training.{name} must be a positive integer.")
+    vector_loss_weight = config.deterministic.vector_loss_weight
+    if (
+        isinstance(vector_loss_weight, bool)
+        or not isinstance(vector_loss_weight, (int, float))
+        or not math.isfinite(vector_loss_weight)
+        or vector_loss_weight < 0
+    ):
+        raise ConfigurationError(
+            "deterministic.vector_loss_weight must be finite and non-negative."
+        )
     if (
         not math.isfinite(config.deterministic.direction_loss_weight)
         or config.deterministic.direction_loss_weight < 0

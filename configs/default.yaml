@@ -27,6 +27,7 @@ deterministic:
   max_epochs: 100
   gradient_loss_weight: 0.1
   early_stopping_patience: 12
+  vector_loss_weight: 0.1
   direction_loss_weight: 0.0
   speed_loss_weight: 0.0
   direction_min_speed_mps: 0.5
