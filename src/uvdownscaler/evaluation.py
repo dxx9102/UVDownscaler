@@ -174,6 +174,119 @@ class _RegionAccumulator:
         return result
 
 
+@dataclass(frozen=True)
+class _SpeedBinDefinition:
+    key: str
+    lower_mps: float
+    upper_mps: float | None
+
+
+_SPEED_BIN_DEFINITIONS = (
+    _SpeedBinDefinition("speed_0_3", 0.0, 3.0),
+    _SpeedBinDefinition("speed_3_5", 3.0, 5.0),
+    _SpeedBinDefinition("speed_5_8", 5.0, 8.0),
+    _SpeedBinDefinition("speed_8_12", 8.0, 12.0),
+    _SpeedBinDefinition("speed_ge_12", 12.0, None),
+)
+_SPEED_BIN_BOUNDARIES = tuple(
+    definition.upper_mps
+    for definition in _SPEED_BIN_DEFINITIONS
+    if definition.upper_mps is not None
+)
+_REGION_NAMES = ("all", "land", "sea")
+
+
+def _new_speed_bin_accumulators() -> dict[str, dict[str, _RegionAccumulator]]:
+    return {
+        definition.key: {name: _RegionAccumulator() for name in _REGION_NAMES}
+        for definition in _SPEED_BIN_DEFINITIONS
+    }
+
+
+def _target_speed_bin_indices(target: Tensor) -> Tensor:
+    target_speed = torch.linalg.vector_norm(target, dim=1, keepdim=True)
+    boundaries = target.new_tensor(_SPEED_BIN_BOUNDARIES)
+    return torch.bucketize(target_speed, boundaries, right=True)
+
+
+def _accumulate_speed_bins(
+    accumulators_by_bin: dict[str, dict[str, _RegionAccumulator]],
+    baseline_accumulators_by_bin: dict[str, dict[str, _RegionAccumulator]],
+    prediction: Tensor,
+    target: Tensor,
+    baseline: Tensor,
+    region_validities: dict[str, Tensor],
+    wind_direction_min_speed: float,
+) -> None:
+    speed_bin_indices = _target_speed_bin_indices(target)
+    for bin_index, definition in enumerate(_SPEED_BIN_DEFINITIONS):
+        target_mask = speed_bin_indices == bin_index
+        for name, region_validity in region_validities.items():
+            bin_validity = region_validity * target_mask
+            accumulators_by_bin[definition.key][name].add_deterministic(
+                prediction,
+                target,
+                bin_validity,
+                wind_direction_min_speed,
+            )
+            baseline_accumulators_by_bin[definition.key][name].add_deterministic(
+                baseline,
+                target,
+                bin_validity,
+                wind_direction_min_speed,
+            )
+
+
+def _safe_ratio(numerator: float, denominator: float) -> float:
+    return numerator / denominator if denominator else 0.0
+
+
+def _build_speed_bins_payload(
+    accumulators_by_bin: dict[str, dict[str, _RegionAccumulator]],
+    baseline_accumulators_by_bin: dict[str, dict[str, _RegionAccumulator]],
+    region_accumulators: dict[str, _RegionAccumulator],
+    baseline_region_accumulators: dict[str, _RegionAccumulator],
+) -> dict[str, dict[str, Any]]:
+    payload: dict[str, dict[str, Any]] = {}
+    for definition in _SPEED_BIN_DEFINITIONS:
+        bin_accumulators = accumulators_by_bin[definition.key]
+        bin_baseline_accumulators = baseline_accumulators_by_bin[definition.key]
+        payload[definition.key] = {
+            "lower_mps": definition.lower_mps,
+            "upper_mps": definition.upper_mps,
+            "cell_counts": {name: bin_accumulators[name].cell_count for name in _REGION_NAMES},
+            "cell_fractions": {
+                name: _safe_ratio(
+                    bin_accumulators[name].cell_count,
+                    region_accumulators[name].cell_count,
+                )
+                for name in _REGION_NAMES
+            },
+            "vector_squared_error_shares": {
+                name: _safe_ratio(
+                    bin_accumulators[name].vector_squared_error,
+                    region_accumulators[name].vector_squared_error,
+                )
+                for name in _REGION_NAMES
+            },
+            "baseline_vector_squared_error_shares": {
+                name: _safe_ratio(
+                    bin_baseline_accumulators[name].vector_squared_error,
+                    baseline_region_accumulators[name].vector_squared_error,
+                )
+                for name in _REGION_NAMES
+            },
+            "metrics": {
+                name: bin_accumulators[name].result(ensemble=False) for name in _REGION_NAMES
+            },
+            "baseline_metrics": {
+                name: bin_baseline_accumulators[name].result(ensemble=False)
+                for name in _REGION_NAMES
+            },
+        }
+    return payload
+
+
 def evaluate_split(
     config: ProjectConfig,
     *,
@@ -222,9 +335,10 @@ def evaluate_split(
         shuffle=False,
         num_workers=0,
     )
-    region_names = ("all", "land", "sea")
-    accumulators = {name: _RegionAccumulator() for name in region_names}
-    baseline_accumulators = {name: _RegionAccumulator() for name in region_names}
+    accumulators = {name: _RegionAccumulator() for name in _REGION_NAMES}
+    baseline_accumulators = {name: _RegionAccumulator() for name in _REGION_NAMES}
+    speed_bin_accumulators = _new_speed_bin_accumulators()
+    baseline_speed_bin_accumulators = _new_speed_bin_accumulators()
     monthly: dict[str, dict[str, Any]] = {}
     loader_batch_size = inference_loader_batch_size(config, stage)
     for batch_index, batch in enumerate(loader):
@@ -262,6 +376,15 @@ def evaluate_split(
                 validity,
                 config.evaluation.wind_direction_min_speed,
             )
+        _accumulate_speed_bins(
+            speed_bin_accumulators,
+            baseline_speed_bin_accumulators,
+            prediction,
+            moved["raw_target"],
+            moved["raw_baseline"],
+            region_validities,
+            config.evaluation.wind_direction_min_speed,
+        )
         for month in dict.fromkeys(batch_months):
             local_indices = [index for index, value in enumerate(batch_months) if value == month]
             index_tensor = torch.tensor(local_indices, device=device, dtype=torch.long)
@@ -275,13 +398,19 @@ def evaluate_split(
                 month,
                 {
                     "samples": 0,
-                    "accumulators": {name: _RegionAccumulator() for name in region_names},
-                    "baseline_accumulators": {name: _RegionAccumulator() for name in region_names},
+                    "accumulators": {name: _RegionAccumulator() for name in _REGION_NAMES},
+                    "baseline_accumulators": {name: _RegionAccumulator() for name in _REGION_NAMES},
+                    "speed_bin_accumulators": _new_speed_bin_accumulators(),
+                    "baseline_speed_bin_accumulators": _new_speed_bin_accumulators(),
                 },
             )
             monthly_batch["samples"] += len(local_indices)
-            for name, validity in region_validities.items():
-                selected_validity = validity.index_select(0, index_tensor)
+            selected_region_validities = {
+                name: validity.index_select(0, index_tensor)
+                for name, validity in region_validities.items()
+            }
+            for name in region_validities:
+                selected_validity = selected_region_validities[name]
                 monthly_batch["accumulators"][name].add_deterministic(
                     selected_prediction,
                     selected_target,
@@ -298,6 +427,15 @@ def evaluate_split(
                     monthly_batch["accumulators"][name].add_ensemble(
                         selected_members, selected_target, selected_validity, selected_prediction
                     )
+            _accumulate_speed_bins(
+                monthly_batch["speed_bin_accumulators"],
+                monthly_batch["baseline_speed_bin_accumulators"],
+                selected_prediction,
+                selected_target,
+                selected_baseline,
+                selected_region_validities,
+                config.evaluation.wind_direction_min_speed,
+            )
     close_worker_files(dataset)
     return {
         "stage": stage,
@@ -313,6 +451,12 @@ def evaluate_split(
             name: accumulator.result(ensemble=False)
             for name, accumulator in baseline_accumulators.items()
         },
+        "speed_bins": _build_speed_bins_payload(
+            speed_bin_accumulators,
+            baseline_speed_bin_accumulators,
+            accumulators,
+            baseline_accumulators,
+        ),
         "monthly": {
             month: {
                 "samples": values["samples"],
@@ -324,6 +468,12 @@ def evaluate_split(
                     name: accumulator.result(ensemble=False)
                     for name, accumulator in values["baseline_accumulators"].items()
                 },
+                "speed_bins": _build_speed_bins_payload(
+                    values["speed_bin_accumulators"],
+                    values["baseline_speed_bin_accumulators"],
+                    values["accumulators"],
+                    values["baseline_accumulators"],
+                ),
             }
             for month, values in monthly.items()
         },

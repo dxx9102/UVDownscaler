@@ -240,6 +240,167 @@ def test_spread_skill_correlation_is_one_for_increasing_paired_values() -> None:
     assert accumulator.result(True)["spread_skill_correlation"] == pytest.approx(1.0)
 
 
+def test_speed_bins_use_half_open_boundaries_with_boundaries_in_right_bin() -> None:
+    speeds = torch.tensor([2.999, 3.0, 4.999, 5.0, 7.999, 8.0, 11.999, 12.0])
+    target = torch.stack((speeds, torch.zeros_like(speeds)), dim=1).view(-1, 2, 1, 1)
+    prediction = torch.zeros_like(target)
+    baseline = torch.zeros_like(target)
+    validity = torch.ones(8, 1, 1, 1)
+    region_validities = {
+        "all": validity,
+        "land": validity,
+        "sea": torch.zeros_like(validity),
+    }
+    speed_bins = evaluation._new_speed_bin_accumulators()
+    baseline_speed_bins = evaluation._new_speed_bin_accumulators()
+
+    assert evaluation._target_speed_bin_indices(target).flatten().tolist() == [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+    ]
+    evaluation._accumulate_speed_bins(
+        speed_bins,
+        baseline_speed_bins,
+        prediction,
+        target,
+        baseline,
+        region_validities,
+        wind_direction_min_speed=0.5,
+    )
+
+    assert [speed_bins[key]["all"].cell_count for key in speed_bins] == [1, 2, 2, 2, 1]
+    assert all(
+        baseline_speed_bins[key]["all"].cell_count == count
+        for key, count in zip(
+            speed_bins,
+            (1, 2, 2, 2, 1),
+            strict=True,
+        )
+    )
+
+
+def test_speed_bin_payload_uses_region_masks_common_counts_and_separate_error_shares() -> None:
+    target_speeds = torch.tensor([1.0, 4.0, 6.0, 9.0, 13.0])
+    target = torch.stack((target_speeds, torch.zeros_like(target_speeds)), dim=1).view(-1, 2, 1, 1)
+    model_errors = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
+    baseline_errors = torch.tensor([5.0, 4.0, 3.0, 2.0, 1.0])
+    prediction = torch.stack(
+        (target_speeds + model_errors, torch.zeros_like(target_speeds)), dim=1
+    ).view(-1, 2, 1, 1)
+    baseline = torch.stack(
+        (target_speeds + baseline_errors, torch.zeros_like(target_speeds)), dim=1
+    ).view(-1, 2, 1, 1)
+    land = torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0]).view(-1, 1, 1, 1)
+    region_validities = {"all": torch.ones_like(land), "land": land, "sea": 1.0 - land}
+    speed_bins = evaluation._new_speed_bin_accumulators()
+    baseline_speed_bins = evaluation._new_speed_bin_accumulators()
+    region_accumulators = {name: _RegionAccumulator() for name in evaluation._REGION_NAMES}
+    baseline_region_accumulators = {name: _RegionAccumulator() for name in evaluation._REGION_NAMES}
+    for name, validity in region_validities.items():
+        region_accumulators[name].add_deterministic(prediction, target, validity, 0.5)
+        baseline_region_accumulators[name].add_deterministic(baseline, target, validity, 0.5)
+
+    evaluation._accumulate_speed_bins(
+        speed_bins,
+        baseline_speed_bins,
+        prediction,
+        target,
+        baseline,
+        region_validities,
+        wind_direction_min_speed=0.5,
+    )
+    payload = evaluation._build_speed_bins_payload(
+        speed_bins,
+        baseline_speed_bins,
+        region_accumulators,
+        baseline_region_accumulators,
+    )
+
+    expected_keys = {"speed_0_3", "speed_3_5", "speed_5_8", "speed_8_12", "speed_ge_12"}
+    assert set(payload) == expected_keys
+    assert payload["speed_ge_12"]["upper_mps"] is None
+    assert payload["speed_0_3"]["cell_counts"] == {"all": 1, "land": 1, "sea": 0}
+    assert payload["speed_3_5"]["cell_counts"] == {"all": 1, "land": 0, "sea": 1}
+    assert payload["speed_5_8"]["cell_counts"] == {"all": 1, "land": 1, "sea": 0}
+    assert payload["speed_8_12"]["cell_counts"] == {"all": 1, "land": 0, "sea": 1}
+    assert payload["speed_ge_12"]["cell_counts"] == {"all": 1, "land": 1, "sea": 0}
+    assert payload["speed_5_8"]["metrics"]["sea"] == {}
+    assert payload["speed_5_8"]["baseline_metrics"]["sea"] == {}
+    assert payload["speed_0_3"]["metrics"]["sea"] == {}
+    assert payload["speed_0_3"]["baseline_metrics"]["sea"] == {}
+    assert set(payload["speed_3_5"]["metrics"]["all"]) == {
+        "vector_rmse",
+        "mae",
+        "u_bias",
+        "v_bias",
+        "wind_speed_rmse",
+        "wind_direction_mae_deg",
+        "wind_direction_rmse_deg",
+    }
+    assert (
+        payload["speed_3_5"]["metrics"]["all"]["u_bias"]
+        != payload["speed_3_5"]["baseline_metrics"]["all"]["u_bias"]
+    )
+    assert payload["speed_5_8"]["metrics"]["all"]["u_bias"] == pytest.approx(3.0)
+    assert payload["speed_5_8"]["baseline_metrics"]["all"]["u_bias"] == pytest.approx(3.0)
+    assert payload["speed_0_3"]["vector_squared_error_shares"]["all"] == pytest.approx(1.0 / 55.0)
+    assert payload["speed_0_3"]["baseline_vector_squared_error_shares"]["all"] == pytest.approx(
+        25.0 / 55.0
+    )
+    for region in evaluation._REGION_NAMES:
+        assert sum(payload[key]["cell_fractions"][region] for key in payload) == pytest.approx(1.0)
+        assert sum(
+            payload[key]["vector_squared_error_shares"][region] for key in payload
+        ) == pytest.approx(1.0)
+        assert sum(
+            payload[key]["baseline_vector_squared_error_shares"][region] for key in payload
+        ) == pytest.approx(1.0)
+
+
+def test_speed_bin_payload_always_contains_null_aware_empty_bins() -> None:
+    speed_bins = evaluation._new_speed_bin_accumulators()
+    baseline_speed_bins = evaluation._new_speed_bin_accumulators()
+    region_accumulators = {name: _RegionAccumulator() for name in evaluation._REGION_NAMES}
+    baseline_region_accumulators = {name: _RegionAccumulator() for name in evaluation._REGION_NAMES}
+
+    payload = evaluation._build_speed_bins_payload(
+        speed_bins,
+        baseline_speed_bins,
+        region_accumulators,
+        baseline_region_accumulators,
+    )
+
+    assert list(payload) == [
+        "speed_0_3",
+        "speed_3_5",
+        "speed_5_8",
+        "speed_8_12",
+        "speed_ge_12",
+    ]
+    assert payload["speed_ge_12"]["upper_mps"] is None
+    for value in payload.values():
+        assert value["cell_counts"] == {"all": 0, "land": 0, "sea": 0}
+        assert value["cell_fractions"] == {"all": 0.0, "land": 0.0, "sea": 0.0}
+        assert value["vector_squared_error_shares"] == {
+            "all": 0.0,
+            "land": 0.0,
+            "sea": 0.0,
+        }
+        assert value["baseline_vector_squared_error_shares"] == {
+            "all": 0.0,
+            "land": 0.0,
+            "sea": 0.0,
+        }
+        assert value["metrics"] == {"all": {}, "land": {}, "sea": {}}
+        assert value["baseline_metrics"] == {"all": {}, "land": {}, "sea": {}}
+
+
 def test_evaluate_split_monthly_baseline_and_diffusion_accumulation(
     project_config: ProjectConfig, monkeypatch
 ) -> None:
@@ -328,6 +489,9 @@ def test_evaluate_split_monthly_baseline_and_diffusion_accumulation(
             )
             return members, prediction
 
+        def deterministic_batch(self, batch):
+            return batch["prediction"]
+
     config = project_config
     config.diffusion.sampler_steps = 2
     config.diffusion.ensemble_members = 2
@@ -377,9 +541,58 @@ def test_evaluate_split_monthly_baseline_and_diffusion_accumulation(
         "spread_skill_correlation"
     ] == pytest.approx(1.0)
     assert "fair_crps" not in result["baseline_metrics"]["all"]
+    expected_speed_bins = {
+        "speed_0_3",
+        "speed_3_5",
+        "speed_5_8",
+        "speed_8_12",
+        "speed_ge_12",
+    }
+    assert set(result["speed_bins"]) == expected_speed_bins
+    assert set(result["monthly"]["2024-01"]["speed_bins"]) == expected_speed_bins
+    assert result["speed_bins"]["speed_0_3"]["cell_counts"] == {
+        "all": 8,
+        "land": 4,
+        "sea": 4,
+    }
+    assert result["monthly"]["2024-01"]["speed_bins"]["speed_0_3"]["cell_counts"] == {
+        "all": 4,
+        "land": 2,
+        "sea": 2,
+    }
+    assert result["monthly"]["2024-02"]["speed_bins"]["speed_0_3"]["cell_counts"] == {
+        "all": 2,
+        "land": 2,
+        "sea": 0,
+    }
+    assert result["speed_bins"]["speed_0_3"]["cell_fractions"]["all"] == pytest.approx(1.0)
+    assert result["speed_bins"]["speed_0_3"]["vector_squared_error_shares"]["all"] == pytest.approx(
+        1.0
+    )
+    assert result["speed_bins"]["speed_0_3"]["baseline_vector_squared_error_shares"][
+        "all"
+    ] == pytest.approx(1.0)
+    assert result["speed_bins"]["speed_3_5"]["metrics"]["all"] == {}
+    assert result["speed_bins"]["speed_3_5"]["baseline_metrics"]["all"] == {}
+    assert "fair_crps" not in result["speed_bins"]["speed_0_3"]["metrics"]["all"]
+    assert "spread" not in result["monthly"]["2024-01"]["speed_bins"]["speed_0_3"]["metrics"]["all"]
 
     limited = evaluation.evaluate_split(
         config, stage="diffusion", checkpoint="unused", split="val", device_request="cpu", limit=3
     )
     assert list(limited["monthly"]) == ["2024-01", "2024-02"]
     assert limited["samples"] == 3
+    assert limited["speed_bins"]["speed_0_3"]["cell_counts"]["all"] == 6
+    seed_calls_before_deterministic = list(seed_calls)
+    deterministic = evaluation.evaluate_split(
+        config,
+        stage="deterministic",
+        checkpoint="unused",
+        split="val",
+        device_request="cpu",
+        limit=3,
+    )
+    assert set(deterministic["speed_bins"]) == expected_speed_bins
+    assert set(deterministic["monthly"]["2024-01"]["speed_bins"]) == expected_speed_bins
+    assert deterministic["speed_bins"]["speed_0_3"]["cell_counts"]["all"] == 6
+    assert seed_calls == seed_calls_before_deterministic

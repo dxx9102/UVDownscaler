@@ -334,6 +334,17 @@ all/land/sea 区域直接累积误差）。`metrics` 始终只表示
 `YYYY-MM` 键组织，每项包含 `samples`、`metrics` 和 `baseline_metrics`，并使用与整体
 评估相同的区域及风向阈值约定。一个 DataLoader batch 跨月时会按样本切分月度统计，
 不会改变模型推理 batch 或 diffusion seed 序列；`--limit` 后的样本仍按实际目标月份归档。
+
+顶层和每个 `monthly` 条目还包含 `speed_bins`，使用该时间/格点的真值目标风速
+`sqrt(raw_target_u^2 + raw_target_v^2)` 分档，并在每个 `all/land/sea` 区域内与有效性
+掩码相交。固定档位为 `[0, 3)`、`[3, 5)`、`[5, 8)`、`[8, 12)` 和 `[12, +inf)`
+m/s；exact 边界值进入右侧档位，末档的 `upper_mps` 为 JSON `null`。每档的
+`cell_counts` 是有效格点×时间计数，`cell_fractions` 是该计数相对同区域总有效格点的
+比例。`vector_squared_error_shares` 和 `baseline_vector_squared_error_shares` 分别表示
+模型和 baseline 在该档的向量平方误差相对同区域各自总向量平方误差的占比；空分母为
+`0.0`。模型和 baseline 使用完全相同的真值风速及区域掩码。每档 `metrics` 与
+`baseline_metrics` 提供确定性的 `all/land/sea` 指标；扩散阶段也只使用集合均值计算这些
+分档指标，不在每档重复输出 `fair_crps`、`spread` 或 spread-skill 指标。
 顶层 `checkpoint` 字段记录本次实际加载的 checkpoint 规范化绝对路径（相对路径和符号链接
 会在评估开始时解析）。
 
