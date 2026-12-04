@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from uvdownscaler.baseline_analysis import analyze_baseline_residuals, write_baseline_analysis
 from uvdownscaler.config import load_config
 from uvdownscaler.data import (
     NetCDFCatalog,
@@ -97,6 +98,14 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate_parser.add_argument("--limit", type=int, help="Evaluate only the first N target times")
     evaluate_parser.add_argument("--output", type=Path, help="Optional metrics JSON path")
 
+    analysis_parser = subparsers.add_parser(
+        "analyze-baseline-residuals", help="Analyze raw interpolated baseline residuals"
+    )
+    _add_common_config(analysis_parser)
+    analysis_parser.add_argument("--split", choices=("train", "val", "test"), default="test")
+    analysis_parser.add_argument("--limit", type=int, help="Analyze only the first N target times")
+    analysis_parser.add_argument("--output-dir", type=Path, required=True)
+
     predict_parser = subparsers.add_parser("predict", help="Write CF-style prediction NetCDF")
     _add_common_config(predict_parser)
     predict_parser.add_argument("--stage", choices=("deterministic", "diffusion"), required=True)
@@ -152,6 +161,10 @@ def main(argv: list[str] | None = None) -> int:
             print(rendered)
             if args.output:
                 write_metrics(result, args.output)
+        elif args.command == "analyze-baseline-residuals":
+            result = analyze_baseline_residuals(config, split=args.split, limit=args.limit)
+            paths = write_baseline_analysis(result, args.output_dir)
+            print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
         elif args.command == "predict":
             output = args.output or (
                 Path(config.output.directory)

@@ -86,6 +86,41 @@ uvdownscaler train \
 
 ## Python 环境与集群作业
 
+### 基线残差分析
+
+无需 checkpoint 即可分析同一目标时刻的双线性插值 baseline 与高分辨率目标：
+
+```bash
+uvdownscaler analyze-baseline-residuals \
+  --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
+  --output-dir outputs/baseline-residuals --limit 100
+```
+
+该分析本身仍是 CPU 流式任务；但集群分区策略要求作业申请 GPU，因此包装脚本默认使用
+`a800x_595` 分区并申请一张 GPU，供 CPU 分析作业满足调度要求；可通过
+`UVDOWNSCALER_CPU_PARTITION` 覆盖分区。上面的直接命令
+仅适合小规模调试，真实数据分析不要在登录节点执行。应使用包装脚本创建时间戳隔离的作业目录
+并提交作业：
+
+```bash
+bash scripts/prepare_baseline_residual_analysis_yhbatch.sh --limit 1000
+# 脚本自动提交作业；提交后查看运行目录中的 logs/yhbatch.log
+```
+
+提交命令包含 `yhbatch -p a800x_595 -G 1`，不设置 CPU `-c` 参数。包装脚本会输出运行目录、
+日志路径、结果目录和提交状态；`yhbatch` 返回非零状态时包装脚本也以相同状态退出。
+
+该入口逐样本流式读取 `UVDownscalerDataset` 的 `raw_baseline` 与 `raw_target`，按目标风速
+`[0,3)、[3,5)、[5,8)、[8,12)、[12,∞)`、`YYYY-MM`、年份、全年以及 `all/land/sea`
+统计。定义为 `Δu=GT_u-baseline_u`、`Δv=GT_v-baseline_v`、
+`Δspeed=|GT|-|baseline|`，`vector_magnitude=sqrt(Δu²+Δv²)`，单位均为 m/s；计数比例的
+分母是同一 period/region 的全部速度档有效格点。输出 `baseline_residuals.json`、完整列的
+`baseline_residuals.csv`、未截断的 `baseline_residuals_histograms.json` 和带 P5/P50/P95、零线
+及 m/s 坐标的 SVG。分位数采用 0.1 m/s 直方图的离散次序统计，rank=`floor(p*(n-1))`，箱中点
+近似误差不超过 0.05 m/s；这不是 NumPy 默认线性插值。若模型输出归一化残差，则该残差
+乘以对应 `target_wind` 标准差后才是物理 `Δu/Δv`；本分析直接使用 raw 物理值，
+不混淆标量风速差。
+
 确定性训练可由提交端包装脚本自动创建隔离的时间戳运行目录。脚本会把日志、checkpoint
 和便携确定性 checkpoint 固定到该目录，并拒绝通过 `--set` 覆盖这些路径；训练使用的
 统计缓存仍采用默认位置，不会复制或重新计算：
