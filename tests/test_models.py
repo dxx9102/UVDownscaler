@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any, cast
 
 import lightning as L
@@ -12,10 +13,12 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 import uvdownscaler.models.deterministic as deterministic_models
-from uvdownscaler.config import ProjectConfig
+from uvdownscaler.cli import _parse_overrides
+from uvdownscaler.config import ProjectConfig, load_config
 from uvdownscaler.data import (
     NetCDFCatalog,
     ResidualStatistics,
+    TrainingStatistics,
     UVDownscalerDataset,
     compute_training_statistics,
 )
@@ -560,6 +563,32 @@ def test_training_stage_optimizer_configuration_runs_with_lightning(
         )
         trainer.fit(stage, DataLoader(dataset, batch_size=2))
         assert trainer.current_epoch == stage.max_epochs
+
+
+def test_scientific_weight_decay_overrides_reach_stage_optimizers() -> None:
+    config_path = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
+    config = load_config(
+        config_path,
+        environ={"UVDOWNSCALER_DATA_ROOT": "/tmp/data"},
+        overrides=_parse_overrides(
+            ["deterministic.weight_decay=1e-4", "diffusion.weight_decay=2e-4"]
+        ),
+    )
+    unused_statistics = cast(TrainingStatistics, None)
+    deterministic = DeterministicLightningModule(config, unused_statistics)
+    diffusion = DiffusionLightningModule(
+        config,
+        unused_statistics,
+        DeterministicUNet(base_channels=4, depth=2),
+        ResidualStatistics(0.0, 0.0, 1.0),
+    )
+
+    for module, expected_weight_decay in (
+        (deterministic, 1e-4),
+        (diffusion, 2e-4),
+    ):
+        configured = module.configure_optimizers()
+        assert configured["optimizer"].defaults["weight_decay"] == expected_weight_decay
 
 
 def test_residual_statistics_device_follows_configuration(

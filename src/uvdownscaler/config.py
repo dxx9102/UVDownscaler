@@ -269,6 +269,15 @@ def validate_config(config: ProjectConfig) -> None:
         value = getattr(config.training, name)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ConfigurationError(f"training.{name} must be a positive integer.")
+    for stage_name in ("deterministic", "diffusion"):
+        weight_decay = getattr(config, stage_name).weight_decay
+        if (
+            isinstance(weight_decay, bool)
+            or not isinstance(weight_decay, (int, float))
+            or not math.isfinite(weight_decay)
+            or weight_decay < 0
+        ):
+            raise ConfigurationError(f"{stage_name}.weight_decay must be finite and non-negative.")
     vector_loss_weight = config.deterministic.vector_loss_weight
     if (
         isinstance(vector_loss_weight, bool)

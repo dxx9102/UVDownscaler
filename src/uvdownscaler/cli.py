@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,8 @@ from uvdownscaler.evaluation import evaluate_split, write_metrics
 from uvdownscaler.prediction import predict_split
 from uvdownscaler.training import train_stage
 
+_SCIENTIFIC_NOTATION_PATTERN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+")
+
 
 def _parse_overrides(values: list[str]) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
@@ -29,7 +32,10 @@ def _parse_overrides(values: list[str]) -> dict[str, Any]:
         key, separator, raw_value = item.partition("=")
         if not separator or not key or not raw_value:
             raise ValueError(f"--set expects key=value, received {item!r}.")
-        overrides[key] = yaml.safe_load(raw_value)
+        if _SCIENTIFIC_NOTATION_PATTERN.fullmatch(raw_value):
+            overrides[key] = float(raw_value)
+        else:
+            overrides[key] = yaml.safe_load(raw_value)
     return overrides
 
 
@@ -51,7 +57,10 @@ def _add_common_config(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         metavar="KEY=VALUE",
-        help="Override one dataclass field, for example data.batch_size=2",
+        help=(
+            "Override one dataclass field, for example data.batch_size=2; "
+            "scientific notation such as deterministic.weight_decay=1e-4 is accepted"
+        ),
     )
 
 

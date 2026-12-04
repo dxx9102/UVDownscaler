@@ -14,6 +14,82 @@ from uvdownscaler.config import (
 )
 from uvdownscaler.errors import ConfigurationError
 
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
+
+
+def test_parse_overrides_handles_scientific_notation_without_broad_casting() -> None:
+    parsed = _parse_overrides(
+        [
+            "scientific.a=1e-4",
+            "scientific.b=5e-5",
+            "scientific.c=1E-4",
+            "scientific.d=.5e-3",
+            "ordinary.auto=auto",
+            "ordinary.short_exponent=1e",
+            "ordinary.missing_mantissa=e-4",
+            "ordinary.text=abc",
+            "ordinary.boolean=true",
+            "ordinary.integer=1",
+            "ordinary.float=1.0",
+        ]
+    )
+
+    assert parsed["scientific.a"] == pytest.approx(1e-4)
+    assert parsed["scientific.b"] == pytest.approx(5e-5)
+    assert parsed["scientific.c"] == pytest.approx(1e-4)
+    assert parsed["scientific.d"] == pytest.approx(5e-4)
+    assert all(isinstance(parsed[f"scientific.{name}"], float) for name in ("a", "b", "c", "d"))
+    assert parsed["ordinary.auto"] == "auto"
+    assert parsed["ordinary.short_exponent"] == "1e"
+    assert parsed["ordinary.missing_mantissa"] == "e-4"
+    assert parsed["ordinary.text"] == "abc"
+    assert parsed["ordinary.boolean"] is True
+    assert parsed["ordinary.integer"] == 1
+    assert type(parsed["ordinary.integer"]) is int
+    assert parsed["ordinary.float"] == 1.0
+
+
+def test_load_config_applies_scientific_weight_decay_to_one_stage_only() -> None:
+    deterministic = load_config(
+        DEFAULT_CONFIG_PATH,
+        environ={"UVDOWNSCALER_DATA_ROOT": "/tmp/data"},
+        overrides=_parse_overrides(["deterministic.weight_decay=1e-4"]),
+    )
+    assert deterministic.deterministic.weight_decay == pytest.approx(1e-4)
+    assert deterministic.diffusion.weight_decay == pytest.approx(1e-5)
+
+    diffusion = load_config(
+        DEFAULT_CONFIG_PATH,
+        environ={"UVDOWNSCALER_DATA_ROOT": "/tmp/data"},
+        overrides=_parse_overrides(["diffusion.weight_decay=2e-4"]),
+    )
+    assert diffusion.deterministic.weight_decay == pytest.approx(1e-5)
+    assert diffusion.diffusion.weight_decay == pytest.approx(2e-4)
+
+
+@pytest.mark.parametrize("stage_name", ["deterministic", "diffusion"])
+@pytest.mark.parametrize(
+    "invalid_weight_decay",
+    ["1e-4", True, float("nan"), float("inf"), -1e-4],
+)
+def test_weight_decay_validation_rejects_invalid_values(
+    project_config: ProjectConfig, stage_name: str, invalid_weight_decay: object
+) -> None:
+    stage = getattr(project_config, stage_name)
+    stage.weight_decay = invalid_weight_decay
+
+    with pytest.raises(ConfigurationError, match=rf"{stage_name}\.weight_decay"):
+        validate_config(project_config)
+
+
+@pytest.mark.parametrize("stage_name", ["deterministic", "diffusion"])
+def test_weight_decay_validation_accepts_zero(
+    project_config: ProjectConfig, stage_name: str
+) -> None:
+    getattr(project_config, stage_name).weight_decay = 0.0
+
+    validate_config(project_config)
+
 
 def test_config_expands_data_root_and_rejects_overlapping_splits(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
