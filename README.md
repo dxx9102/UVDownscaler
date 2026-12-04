@@ -334,6 +334,8 @@ all/land/sea 区域直接累积误差）。`metrics` 始终只表示
 `YYYY-MM` 键组织，每项包含 `samples`、`metrics` 和 `baseline_metrics`，并使用与整体
 评估相同的区域及风向阈值约定。一个 DataLoader batch 跨月时会按样本切分月度统计，
 不会改变模型推理 batch 或 diffusion seed 序列；`--limit` 后的样本仍按实际目标月份归档。
+顶层 `checkpoint` 字段记录本次实际加载的 checkpoint 规范化绝对路径（相对路径和符号链接
+会在评估开始时解析）。
 
 预测和评估会为每个 DataLoader batch 使用 `diffusion.seed + batch_index` 派生种子。
 相同配置和数据顺序下，完整 seed 序列及输出可复现，同时避免不同目标时刻重复使用同一张

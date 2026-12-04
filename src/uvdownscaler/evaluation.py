@@ -186,6 +186,8 @@ def evaluate_split(
     """Evaluate one split and return all/land/sea metrics."""
 
     device = resolve_device(device_request)
+    # Resolve once so the recorded provenance exactly matches the path loaded below.
+    checkpoint_path = Path(checkpoint).expanduser().resolve()
     catalog = NetCDFCatalog(config)
     diffusion_values: dict[str, float | int] = {
         "sampler_steps": config.diffusion.sampler_steps,
@@ -196,7 +198,7 @@ def evaluate_split(
         "sigma_max": config.diffusion.sigma_max,
         "rho": config.diffusion.rho,
     }
-    inference = WindInference(stage, checkpoint, device, diffusion_values, config)
+    inference = WindInference(stage, str(checkpoint_path), device, diffusion_values, config)
     if list(catalog.shape) != inference.payload["grid"]["shape"]:
         raise ValueError(
             f"Checkpoint grid shape {inference.payload['grid']['shape']} does not match {catalog.shape}."
@@ -300,6 +302,7 @@ def evaluate_split(
     return {
         "stage": stage,
         "split": split,
+        "checkpoint": str(checkpoint_path),
         "samples": len(dataset),
         "ensemble_members": inference.members if stage == "diffusion" else 1,
         "metrics": {

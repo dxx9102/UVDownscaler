@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -23,7 +24,7 @@ from uvdownscaler.data import (
     compute_training_statistics,
 )
 from uvdownscaler.errors import CheckpointCompatibilityError
-from uvdownscaler.evaluation import evaluate_split
+from uvdownscaler.evaluation import evaluate_split, write_metrics
 from uvdownscaler.inference import (
     WindInference,
     diffusion_batch_seed,
@@ -223,13 +224,23 @@ def test_test_evaluation_preloads_after_limit_and_logs_summary(
         ),
     )
     caplog.set_level("WARNING", logger="uvdownscaler.data")
+    # Evaluation loads and records the same canonical target, including symlinks.
+    checkpoint_link = tmp_path / "checkpoint-link.ckpt"
+    checkpoint_link.symlink_to(checkpoint)
+    monkeypatch.chdir(tmp_path)
     result = evaluate_split(
         project_config,
         stage="deterministic",
-        checkpoint=str(checkpoint),
+        checkpoint="checkpoint-link.ckpt",
         split="test",
         device_request="cpu",
         limit=1,
+    )
+    assert result["checkpoint"] == str(checkpoint.resolve())
+    metrics_path = tmp_path / "metrics" / "deterministic_test.json"
+    write_metrics(result, metrics_path)
+    assert json.loads(metrics_path.read_text(encoding="utf-8"))["checkpoint"] == str(
+        checkpoint.resolve()
     )
     assert result["samples"] == 1
     assert set(result["baseline_metrics"]) == {"all", "land", "sea"}
@@ -402,6 +413,7 @@ def test_diffusion_prediction_member_fields(
         device_request="cpu",
         limit=1,
     )
+    assert evaluation_result["checkpoint"] == str(checkpoint.resolve())
     metrics = evaluation_result["metrics"]["all"]
     assert set(evaluation_result["baseline_metrics"]) == {"all", "land", "sea"}
     assert "fair_crps" not in evaluation_result["baseline_metrics"]["all"]
