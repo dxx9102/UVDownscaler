@@ -44,16 +44,25 @@ def save_checkpoint_bundle(
     destination.parent.mkdir(parents=True, exist_ok=True)
     serialized_config = config.to_dict()
     serialized_config["data"]["root"] = "${UVDOWNSCALER_DATA_ROOT}"
+    architecture_model = model
+    if not isinstance(architecture_model, (DeterministicUNet, EDMPrecond)):
+        raise CheckpointCompatibilityError("Cannot identify checkpoint architecture model.")
+    model_config = {
+        "base_channels": getattr(architecture_model, "base_channels", config.model.base_channels),
+        "depth": getattr(architecture_model, "depth", config.model.depth),
+        "dropout": getattr(architecture_model, "dropout", config.model.dropout),
+        "time_embedding_dim": getattr(
+            architecture_model, "time_embedding_dim", config.model.time_embedding_dim
+        ),
+        "deterministic_head_mode": config.model.deterministic_head_mode,
+    }
+    if stage == "deterministic" and isinstance(model, DeterministicUNet):
+        model_config["deterministic_head_mode"] = model.deterministic_head_mode
     payload: dict[str, Any] = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "stage": stage,
         "model_state_dict": model.state_dict(),
-        "model_config": {
-            "base_channels": config.model.base_channels,
-            "depth": config.model.depth,
-            "dropout": config.model.dropout,
-            "time_embedding_dim": config.model.time_embedding_dim,
-        },
+        "model_config": model_config,
         "config": serialized_config,
         "training_statistics": statistics.to_dict(),
         "data_contract": data_contract(config),
@@ -70,6 +79,14 @@ def save_checkpoint_bundle(
             deterministic_model.state_dict() if deterministic_model is not None else None
         ),
     }
+    if stage == "diffusion" and isinstance(deterministic_model, DeterministicUNet):
+        payload["deterministic_model_config"] = {
+            "base_channels": deterministic_model.base_channels,
+            "depth": deterministic_model.depth,
+            "dropout": deterministic_model.dropout,
+            "time_embedding_dim": deterministic_model.time_embedding_dim,
+            "deterministic_head_mode": deterministic_model.deterministic_head_mode,
+        }
     torch.save(payload, destination)
     return destination
 
@@ -142,8 +159,10 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
         raise CheckpointCompatibilityError(
             "Checkpoint model configuration is missing time_embedding_dim."
         )
+    model_config_values = dict(payload["model_config"])
+    model_config_values.setdefault("deterministic_head_mode", "residual")
     try:
-        model_config = ModelConfig(**payload["model_config"])
+        model_config = ModelConfig(**model_config_values)
     except TypeError as exc:
         raise CheckpointCompatibilityError(
             f"Checkpoint model configuration is incompatible: {exc}"
@@ -167,7 +186,7 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
             "Checkpoint was trained with an incompatible time history."
         )
     if expected_stage == "deterministic":
-        model: torch.nn.Module = DeterministicUNet(**payload["model_config"])
+        model: torch.nn.Module = DeterministicUNet(**model_config_values)
     else:
         residual = payload.get("residual_statistics")
         if not residual or float(residual.get("sigma_data", 0.0)) <= 0:

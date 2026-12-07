@@ -138,6 +138,83 @@ def test_unet_non_divisible_shapes_backward_and_hard_selection() -> None:
     )
 
 
+def test_scale_residual_head_zero_initialization_and_composition() -> None:
+    model = DeterministicUNet(base_channels=4, depth=2, deterministic_head_mode="scale_residual")
+    inputs = torch.randn(1, 8, 9, 11)
+    times = torch.randn(1, 4)
+    output = model(inputs, times)
+    assert output.shape == (1, 6, 9, 11)
+    torch.testing.assert_close(output[:, 4:], torch.zeros_like(output[:, 4:]))
+    baseline = torch.randn(1, 2, 9, 11)
+    mask = torch.zeros(1, 1, 9, 11)
+    mask[..., 3:] = 1
+    composed = compose_deterministic(baseline, output, mask, head_mode="scale_residual")
+    torch.testing.assert_close(
+        composed, baseline + torch.where(mask > 0.5, output[:, :2], output[:, 2:4])
+    )
+
+
+def test_scale_residual_regularizers_are_finite_and_differentiable() -> None:
+    prediction = torch.randn(2, 6, 5, 7, requires_grad=True)
+    baseline = torch.randn(2, 2, 5, 7)
+    target = torch.randn_like(baseline)
+    mask = torch.zeros(2, 1, 5, 7)
+    mask[:, :, :, :3] = 1
+    breakdown = deterministic_loss_breakdown(
+        prediction,
+        target,
+        mask,
+        baseline=baseline,
+        head_mode="scale_residual",
+        residual_orthogonality_weight=0.01,
+        scale_identity_weight=0.001,
+    )
+    assert torch.isfinite(breakdown.total)
+    breakdown.total.backward()
+    assert prediction.grad is not None
+    assert torch.isfinite(prediction.grad).all()
+
+
+def test_scale_residual_orthogonality_values_and_empty_region_statistics() -> None:
+    baseline = torch.tensor([[[[3.0]], [[4.0]]]])
+    prediction = torch.zeros(1, 6, 1, 1)
+    prediction[:, 0, 0, 0] = 3.0
+    prediction[:, 4, 0, 0] = 0.5
+    mask = torch.ones(1, 1, 1, 1)
+    orthogonal = deterministic_loss_breakdown(
+        prediction, torch.zeros_like(baseline), mask, baseline=baseline, head_mode="scale_residual"
+    )
+    assert orthogonal.residual_orthogonality_raw.item() == pytest.approx(1.62)
+    assert orthogonal.land_scale_mean.item() == pytest.approx(1.5)
+    # Empty regions are represented by finite zero-valued diagnostics.
+    assert orthogonal.sea_scale_mean.item() == pytest.approx(0.0)
+    assert torch.isfinite(orthogonal.sea_scale_std)
+    prediction[:, 0] = torch.tensor([[-4.0]])
+    prediction[:, 1] = torch.tensor([[3.0]])
+    perpendicular = deterministic_loss_breakdown(
+        prediction, torch.zeros_like(baseline), mask, baseline=baseline, head_mode="scale_residual"
+    )
+    assert perpendicular.residual_orthogonality_raw.item() == pytest.approx(0.0)
+
+
+def test_scale_residual_heads_receive_nonzero_gradients_with_zero_baseline() -> None:
+    model = DeterministicUNet(base_channels=4, depth=2, deterministic_head_mode="scale_residual")
+    inputs = torch.randn(1, 8, 9, 11)
+    output = model(inputs, torch.zeros(1, 4))
+    baseline = torch.zeros(1, 2, 9, 11)
+    target = torch.ones_like(baseline)
+    mask = torch.ones(1, 1, 9, 11)
+    loss = deterministic_loss_breakdown(
+        output, target, mask, baseline=baseline, head_mode="scale_residual"
+    ).total
+    loss.backward()
+    assert model.land_head.weight.grad is not None
+    assert model.land_head.weight.grad.abs().sum() > 0
+    assert model.land_scale_head is not None
+    assert model.land_scale_head.weight.grad is not None
+    assert torch.isfinite(model.land_scale_head.weight.grad).all()
+
+
 def test_zero_physical_weights_match_legacy_deterministic_loss_exactly() -> None:
     generator = torch.Generator().manual_seed(7)
     residual_prediction = torch.randn(2, 4, 5, 7, generator=generator)

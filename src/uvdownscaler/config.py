@@ -58,6 +58,12 @@ class ModelConfig:
     depth: int = 4
     dropout: float = 0.0
     time_embedding_dim: int = 8
+    deterministic_head_mode: str = "residual"
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "deterministic_head_mode":
+            return "residual"
+        raise AttributeError(f"{type(self).__name__} object has no attribute {name!r}")
 
 
 @dataclass(slots=True)
@@ -79,12 +85,18 @@ class DeterministicConfig(TrainingStageConfig):
     direction_loss_weight: float = 0.0
     speed_loss_weight: float = 0.0
     direction_min_speed_mps: float = 0.5
+    residual_orthogonality_weight: float = 0.01
+    scale_identity_weight: float = 0.001
 
     def __getattr__(self, name: str) -> Any:
         """Read the vector-loss default from pre-field Lightning checkpoints."""
 
         if name == "vector_loss_weight":
             return _DEFAULT_VECTOR_LOSS_WEIGHT
+        if name == "residual_orthogonality_weight":
+            return 0.0
+        if name == "scale_identity_weight":
+            return 0.0
         raise AttributeError(f"{type(self).__name__} object has no attribute {name!r}")
 
 
@@ -288,6 +300,21 @@ def validate_config(config: ProjectConfig) -> None:
         raise ConfigurationError(
             "deterministic.vector_loss_weight must be finite and non-negative."
         )
+    if not isinstance(
+        config.model.deterministic_head_mode, str
+    ) or config.model.deterministic_head_mode not in {"residual", "scale_residual"}:
+        raise ConfigurationError(
+            "model.deterministic_head_mode must be residual or scale_residual."
+        )
+    for name in ("residual_orthogonality_weight", "scale_identity_weight"):
+        value = getattr(config.deterministic, name)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ConfigurationError(f"deterministic.{name} must be finite and non-negative.")
     if (
         not math.isfinite(config.deterministic.direction_loss_weight)
         or config.deterministic.direction_loss_weight < 0

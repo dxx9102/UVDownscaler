@@ -48,6 +48,10 @@ class EDMPrecond(nn.Module):
             raise ValueError("sigma_data must be positive.")
         self.sigma_data = float(sigma_data)
         self.condition_channels = condition_channels
+        self.base_channels = base_channels
+        self.depth = depth
+        self.dropout = dropout
+        self.time_embedding_dim = time_embedding_dim
         self.net = SharedUNetBackbone(
             2 + condition_channels + 1,
             2,

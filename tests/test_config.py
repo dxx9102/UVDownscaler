@@ -125,6 +125,33 @@ def test_time_embedding_dimension_default_and_validation(project_config: Project
         validate_config(project_config)
 
 
+@pytest.mark.parametrize("field", ["residual_orthogonality_weight", "scale_identity_weight"])
+@pytest.mark.parametrize("invalid", [True, "0.1", None, float("nan"), float("inf"), -1.0])
+def test_scale_regularizer_weights_require_finite_nonnegative_numbers(
+    project_config: ProjectConfig, field: str, invalid: object
+) -> None:
+    setattr(project_config.deterministic, field, invalid)
+    with pytest.raises(ConfigurationError, match=rf"deterministic\.{field}"):
+        validate_config(project_config)
+
+
+def test_deterministic_head_mode_validation(project_config: ProjectConfig) -> None:
+    project_config.model.deterministic_head_mode = "unknown"
+    with pytest.raises(ConfigurationError, match="deterministic_head_mode"):
+        validate_config(project_config)
+
+
+def test_legacy_slots_objects_supply_new_scale_defaults() -> None:
+    model = ProjectConfig().model
+    deterministic = DeterministicConfig()
+    delattr(model, "deterministic_head_mode")
+    delattr(deterministic, "residual_orthogonality_weight")
+    delattr(deterministic, "scale_identity_weight")
+    assert model.deterministic_head_mode == "residual"
+    assert deterministic.residual_orthogonality_weight == 0.0
+    assert deterministic.scale_identity_weight == 0.0
+
+
 def test_statistics_configuration_validation(project_config: ProjectConfig) -> None:
     project_config.data.stats_chunk_times = 0
     with pytest.raises(ConfigurationError, match="stats_chunk_times"):

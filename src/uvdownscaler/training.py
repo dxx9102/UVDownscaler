@@ -139,6 +139,7 @@ class DeterministicLightningModule(L.LightningModule):
             depth=config.model.depth,
             dropout=config.model.dropout,
             time_embedding_dim=config.model.time_embedding_dim,
+            deterministic_head_mode=config.model.deterministic_head_mode,
         )
         self._validation_squared_error = 0.0
         self._validation_element_count = 0
@@ -166,7 +167,10 @@ class DeterministicLightningModule(L.LightningModule):
         if use_physical_losses:
             if normalized_prediction is None:
                 normalized_prediction = compose_deterministic(
-                    batch["baseline"], residual_prediction, batch["mask"]
+                    batch["baseline"],
+                    residual_prediction,
+                    batch["mask"],
+                    head_mode=self.config.model.deterministic_head_mode,
                 )
             physical_prediction = unnormalize_wind(normalized_prediction, self.statistics)
         return deterministic_loss_breakdown(
@@ -184,6 +188,10 @@ class DeterministicLightningModule(L.LightningModule):
             ),
             physical_prediction=physical_prediction,
             physical_target=batch["raw_target"] if use_physical_losses else None,
+            baseline=batch["baseline"],
+            head_mode=self.config.model.deterministic_head_mode,
+            residual_orthogonality_weight=self.config.deterministic.residual_orthogonality_weight,
+            scale_identity_weight=self.config.deterministic.scale_identity_weight,
         )
 
     def training_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
@@ -202,12 +210,46 @@ class DeterministicLightningModule(L.LightningModule):
         self.log("train_vector_loss", breakdown.vector, batch_size=batch_size)
         self.log("train_direction_loss", breakdown.direction, batch_size=batch_size)
         self.log("train_speed_loss", breakdown.speed, batch_size=batch_size)
+        if self.config.model.deterministic_head_mode == "scale_residual":
+            self.log(
+                "train_residual_orthogonality_loss",
+                breakdown.residual_orthogonality,
+                batch_size=batch_size,
+            )
+            self.log("train_scale_identity_loss", breakdown.scale_identity, batch_size=batch_size)
+            self.log(
+                "train_residual_orthogonality_raw",
+                breakdown.residual_orthogonality_raw.detach(),
+                batch_size=batch_size,
+            )
+            self.log(
+                "train_scale_identity_raw",
+                breakdown.scale_identity_raw.detach(),
+                batch_size=batch_size,
+            )
+            self.log("train_scale_mean", breakdown.scale_mean, batch_size=batch_size)
+            self.log("train_scale_std", breakdown.scale_std, batch_size=batch_size)
+            self.log(
+                "train_land_scale_mean", breakdown.land_scale_mean.detach(), batch_size=batch_size
+            )
+            self.log(
+                "train_land_scale_std", breakdown.land_scale_std.detach(), batch_size=batch_size
+            )
+            self.log(
+                "train_sea_scale_mean", breakdown.sea_scale_mean.detach(), batch_size=batch_size
+            )
+            self.log("train_sea_scale_std", breakdown.sea_scale_std.detach(), batch_size=batch_size)
         return breakdown.total
 
     def validation_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
         del batch_index
         residual_prediction = self.model(self._model_input(batch), batch["time_features"])
-        prediction = compose_deterministic(batch["baseline"], residual_prediction, batch["mask"])
+        prediction = compose_deterministic(
+            batch["baseline"],
+            residual_prediction,
+            batch["mask"],
+            head_mode=self.config.model.deterministic_head_mode,
+        )
         breakdown = self._deterministic_loss_breakdown(
             batch,
             residual_prediction,
@@ -264,6 +306,57 @@ class DeterministicLightningModule(L.LightningModule):
             batch_size=batch_size,
             sync_dist=True,
         )
+        if self.config.model.deterministic_head_mode == "scale_residual":
+            self.log(
+                "val_residual_orthogonality_loss",
+                breakdown.residual_orthogonality,
+                batch_size=batch_size,
+                sync_dist=True,
+            )
+            self.log(
+                "val_scale_identity_loss",
+                breakdown.scale_identity,
+                batch_size=batch_size,
+                sync_dist=True,
+            )
+            self.log(
+                "val_residual_orthogonality_raw",
+                breakdown.residual_orthogonality_raw.detach(),
+                batch_size=batch_size,
+                sync_dist=True,
+            )
+            self.log(
+                "val_scale_identity_raw",
+                breakdown.scale_identity_raw.detach(),
+                batch_size=batch_size,
+                sync_dist=True,
+            )
+            self.log("val_scale_mean", breakdown.scale_mean, batch_size=batch_size, sync_dist=True)
+            self.log("val_scale_std", breakdown.scale_std, batch_size=batch_size, sync_dist=True)
+            self.log(
+                "val_land_scale_mean",
+                breakdown.land_scale_mean.detach(),
+                batch_size=batch_size,
+                sync_dist=True,
+            )
+            self.log(
+                "val_land_scale_std",
+                breakdown.land_scale_std.detach(),
+                batch_size=batch_size,
+                sync_dist=True,
+            )
+            self.log(
+                "val_sea_scale_mean",
+                breakdown.sea_scale_mean.detach(),
+                batch_size=batch_size,
+                sync_dist=True,
+            )
+            self.log(
+                "val_sea_scale_std",
+                breakdown.sea_scale_std.detach(),
+                batch_size=batch_size,
+                sync_dist=True,
+            )
         return breakdown.total
 
     def on_validation_epoch_start(self) -> None:
@@ -325,8 +418,13 @@ def deterministic_physical_prediction(
 
     model_input = build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
     residual = deterministic(model_input, batch["time_features"])
-    selected_normalized = _selected_residual(residual, batch["mask"])
-    prediction_normalized = batch["baseline"] + selected_normalized
+    prediction_normalized = compose_deterministic(
+        batch["baseline"],
+        residual,
+        batch["mask"],
+        head_mode=deterministic.deterministic_head_mode,
+    )
+    selected_normalized = prediction_normalized - batch["baseline"]
     return unnormalize_wind(prediction_normalized, statistics), selected_normalized
 
 

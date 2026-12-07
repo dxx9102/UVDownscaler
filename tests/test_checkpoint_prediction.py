@@ -328,6 +328,7 @@ def test_diffusion_prediction_member_fields(
         },
         project_config,
     )
+
     uv_dataset = UVDownscalerDataset(catalog, "val", stats)
     batch = next(
         iter(
@@ -427,3 +428,82 @@ def test_diffusion_prediction_member_fields(
         rel=1e-6,
         abs=1e-6,
     )
+
+
+def test_diffusion_bundle_keeps_independent_embedded_deterministic_config(
+    project_config: ProjectConfig, tmp_path: Path
+) -> None:
+    catalog = NetCDFCatalog(project_config)
+    stats = compute_training_statistics(catalog)
+    project_config.model.base_channels = 8
+    project_config.model.depth = 3
+    embedded = DeterministicUNet(base_channels=4, depth=2, deterministic_head_mode="scale_residual")
+    denoiser = EDMPrecond(sigma_data=1.0, base_channels=8, depth=3)
+    path = save_checkpoint_bundle(
+        tmp_path / "independent-diffusion.ckpt",
+        stage="diffusion",
+        model=denoiser,
+        config=project_config,
+        statistics=stats,
+        latitude=catalog.high_lat,
+        longitude=catalog.high_lon,
+        residual_statistics=ResidualStatistics(0.0, 0.0, 1.0),
+        deterministic_model=embedded,
+    )
+    payload = load_checkpoint_payload(path)
+    assert payload["model_config"]["base_channels"] == 8
+    assert payload["deterministic_model_config"]["base_channels"] == 4
+    assert payload["deterministic_model_config"]["depth"] == 2
+    assert payload["deterministic_model_config"]["deterministic_head_mode"] == "scale_residual"
+    loaded, _, _ = load_checkpoint_bundle(path, "diffusion")
+    assert isinstance(loaded, EDMPrecond)
+    inference = WindInference(
+        "diffusion",
+        str(path),
+        torch.device("cpu"),
+        {
+            "sampler_steps": 2,
+            "ensemble_members": 2,
+            "member_chunk_size": 1,
+            "seed": 1,
+            "sigma_min": 0.01,
+            "sigma_max": 1.0,
+            "rho": 3.0,
+        },
+        project_config,
+    )
+    assert inference.deterministic is not None
+    assert inference.deterministic.deterministic_head_mode == "scale_residual"
+    batch = {
+        "wind": torch.zeros(1, 3, 2, 5, 7),
+        "terrain": torch.zeros(1, 1, 5, 7),
+        "mask": torch.ones(1, 1, 5, 7),
+        "time_features": torch.zeros(1, 4),
+        "baseline": torch.ones(1, 2, 5, 7),
+    }
+    physical, total_correction = inference.deterministic_prediction(batch)
+    assert physical.shape == (1, 2, 5, 7)
+    assert total_correction.shape == (1, 2, 5, 7)
+
+
+def test_old_deterministic_bundle_without_head_mode_loads_as_residual(
+    project_config: ProjectConfig, tmp_path: Path
+) -> None:
+    catalog = NetCDFCatalog(project_config)
+    stats = compute_training_statistics(catalog)
+    model = DeterministicUNet(base_channels=4, depth=2)
+    path = save_checkpoint_bundle(
+        tmp_path / "old.ckpt",
+        stage="deterministic",
+        model=model,
+        config=project_config,
+        statistics=stats,
+        latitude=catalog.high_lat,
+        longitude=catalog.high_lon,
+    )
+    payload = load_checkpoint_payload(path)
+    payload["model_config"].pop("deterministic_head_mode")
+    torch.save(payload, path)
+    loaded, _, _ = load_checkpoint_bundle(path, "deterministic")
+    assert isinstance(loaded, DeterministicUNet)
+    assert loaded.deterministic_head_mode == "residual"

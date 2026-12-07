@@ -228,8 +228,38 @@ uvdownscaler train \
 
 确定性阶段的基础损失 `B_k` 保持为区域 `k` 内 masked SmoothL1 与
 `gradient_loss_weight *` masked 水平梯度 L1 之和。可选物理损失在物理 `m s-1`
-空间计算：先将按海陆掩码选择的确定性残差加回 baseline，再用训练统计量反归一化；
+空间计算：先将按海陆掩码选择的确定性残差加回 baseline，再用训练统计量反归一化。
+可将 `model.deterministic_head_mode` 设为 `scale_residual`，此时每个海陆头输出
+2 个残差通道和 1 个逐格点尺度增量，最终归一化预测为 `y_hat=(1+a)*x+r`；尺度头
+零初始化，因此训练初始点与旧残差模型等价。`deterministic.residual_orthogonality_weight`
+和 `deterministic.scale_identity_weight` 分别约束尺度修正与残差的投影、以及尺度偏离恒等变换，
+默认值为 `0.01` 和 `0.001`。扩散阶段条件中的确定性残差仍是组合后的总修正量。
 真值使用未归一化的 `raw_target`。
+
+GPU smoke 使用现有提交包装脚本；完整 epoch 仍会扫描训练数据，并不是轻量任务：
+
+```bash
+./scripts/submit_deterministic_yhbatch.sh \
+  --set model.deterministic_head_mode=scale_residual \
+  --set deterministic.max_epochs=1 \
+  --set data.batch_size=2
+```
+
+确认 smoke 通过后，正式训练仍使用完整数据和足够 epoch，例如：
+
+```bash
+./scripts/submit_deterministic_yhbatch.sh \
+  --set model.deterministic_head_mode=scale_residual \
+  --set deterministic.vector_loss_weight=0.1 \
+  --set deterministic.direction_loss_weight=0.05 \
+  --set deterministic.speed_loss_weight=0.1 \
+  --set deterministic.max_epochs=100
+```
+
+新 deterministic 模型训练完成后，必须重新计算残差统计并训练新的 diffusion；不能把旧
+diffusion checkpoint 与新的 deterministic 模型组合使用。无 GPU smoke 资源时，可运行
+`python -m pytest tests/test_models.py -k scale_residual` 做 CPU 合成张量检查，但它不替代
+GPU 训练验证。
 
 - `deterministic.vector_loss_weight`：物理空间向量平方误差项 `V_k` 的权重，默认
   `0.1`。记区域内有效格点数为 `N_k`，且

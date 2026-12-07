@@ -93,7 +93,11 @@ class WindInference:
                     "Diffusion checkpoint does not embed the frozen deterministic model. "
                     "Retrain it with this project version."
                 )
-            deterministic = DeterministicUNet(**payload["model_config"])
+            deterministic_config = dict(
+                payload.get("deterministic_model_config", payload["model_config"])
+            )
+            deterministic_config.setdefault("deterministic_head_mode", "residual")
+            deterministic = DeterministicUNet(**deterministic_config)
             try:
                 deterministic.load_state_dict(deterministic_state, strict=True)
             except RuntimeError as exc:
