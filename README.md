@@ -277,9 +277,24 @@ GPU 训练验证。
   `0.5 m s-1`，与 `evaluation.wind_direction_min_speed` 分开配置。仅按真值风速筛选，
   不按预测风速筛选；没有有效格点时方向损失为可反传的 0。
 
+- `deterministic.sea_high_wind_speed_loss_weight`：海面高风速径向速度损失权重，默认
+  `0.05`。对海面且真值风速位于 `sea_high_wind_start_mps` 到
+  `sea_high_wind_full_weight_mps` 之间的格点使用平滑权重
+  `w=t^2(3-2t)`，其中 `t` 为线性归一化风速；损失为
+  `sum(w*(speed_pred-speed_target)^2)/(sum(w)*scale_mps^2)`，只加入 sea 分支。
+- `deterministic.sea_high_wind_start_mps` 和
+  `deterministic.sea_high_wind_full_weight_mps`：平滑权重起点和满权重阈值，默认
+  `8.0` 和 `12.0 m s-1`，后者必须严格大于前者。
+
+训练和验证日志分别记录 `train_sea_high_wind_speed_loss` 与
+`val_sea_high_wind_speed_loss`。验证阶段还记录海面且真值风速不低于满权重阈值的
+`val_sea_high_wind_vector_rmse`、`val_sea_high_wind_speed_rmse` 和
+`val_sea_high_wind_cell_count`；这些指标不参与 checkpoint 选择。
 每个区域使用
-`L_k=B_k+vector_loss_weight*V_k+direction_loss_weight*D_k+speed_loss_weight*S_k`，
-总损失为 `0.5*(L_land+L_sea)`。向量项在 `land` 和 `sea` 区域分别用各自的格点数计算，
+`L_land=B_land+vector_loss_weight*V_land+direction_loss_weight*D_land+speed_loss_weight*S_land`，
+`L_sea=B_sea+vector_loss_weight*V_sea+direction_loss_weight*D_sea+speed_loss_weight*S_sea`
+`+sea_high_wind_speed_loss_weight*H_sea`，总损失仍为 `0.5*(L_land+L_sea)`。
+因此日志中的 sea 高风速加权项进入总损失时乘以 `0.5`。向量项在 `land` 和 `sea` 区域分别用各自的格点数计算，
 不会把区域大小隐含成不同样本权重。验证使用相同的已配置损失项，但不加入水平梯度项。
 
 `vector_loss_weight` 必须有限且非负；方向、速度权重保持原有兼容语义。默认方向、速度

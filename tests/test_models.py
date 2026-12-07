@@ -28,6 +28,7 @@ from uvdownscaler.models.deterministic import (
     compose_deterministic,
     deterministic_loss,
     deterministic_loss_breakdown,
+    sea_high_wind_speed_loss,
     wind_component_loss,
     wind_direction_loss,
     wind_speed_loss,
@@ -321,6 +322,44 @@ def test_wind_speed_loss_matches_masked_smooth_l1_in_physical_units() -> None:
     assert first_only == pytest.approx(0.5, abs=1e-6)
 
 
+def test_sea_high_wind_speed_loss_smoothstep_and_empty_gradient() -> None:
+    prediction = torch.tensor([[[[9.0, 9.0, 9.0, 9.0]], [[0.0, 0.0, 0.0, 0.0]]]])
+    target = torch.tensor([[[[8.0, 10.0, 12.0, 14.0]], [[0.0, 0.0, 0.0, 0.0]]]])
+    validity = torch.ones(1, 1, 1, 4)
+    result = sea_high_wind_speed_loss(
+        prediction, target, validity, start_mps=8.0, full_weight_mps=12.0, scale_mps=2.0
+    )
+    # t=(speed-8)/(12-8): endpoints are 0/1 and the midpoint has weight 0.5.
+    weights = torch.tensor([0.0, 0.5, 1.0, 1.0])
+    expected = (weights * torch.tensor([1.0, 1.0, 9.0, 25.0])).sum() / (weights.sum() * 4.0)
+    assert result.item() == pytest.approx(expected.item())
+    masked = sea_high_wind_speed_loss(
+        prediction,
+        target,
+        torch.tensor([[[[1.0, 0.0, 1.0, 1.0]]]]),
+        start_mps=8.0,
+        full_weight_mps=12.0,
+        scale_mps=2.0,
+    )
+    masked_expected = (weights[[0, 2, 3]] * torch.tensor([1.0, 9.0, 25.0])).sum() / (
+        weights[[0, 2, 3]].sum() * 4.0
+    )
+    assert masked.item() == pytest.approx(masked_expected.item())
+    zero_prediction = torch.zeros_like(prediction, requires_grad=True)
+    zero = sea_high_wind_speed_loss(
+        zero_prediction,
+        target,
+        torch.zeros_like(validity),
+        start_mps=8.0,
+        full_weight_mps=12.0,
+        scale_mps=2.0,
+    )
+    assert zero.item() == 0.0
+    zero.backward()
+    assert zero_prediction.grad is not None
+    assert torch.isfinite(zero_prediction.grad).all()
+
+
 def test_wind_vector_loss_matches_masked_physical_squared_error() -> None:
     prediction = _wind_vectors([0.0, 0.0], [3.0, 10.0])
     target = _wind_vectors([0.0, 0.0], [1.0, 4.0])
@@ -507,6 +546,7 @@ def test_real_dataset_deterministic_and_diffusion_training_steps(
         "train_vector_loss",
         "train_direction_loss",
         "train_speed_loss",
+        "train_sea_high_wind_speed_loss",
     }
     logged = {name: value for name, value in training_calls}
     assert logged["train_direction_loss"] > 0
@@ -519,6 +559,7 @@ def test_real_dataset_deterministic_and_diffusion_training_steps(
                 + logged["train_vector_loss"]
                 + logged["train_direction_loss"]
                 + logged["train_speed_loss"]
+                + 0.5 * logged["train_sea_high_wind_speed_loss"]
             ).detach()
         )
     )
@@ -530,11 +571,13 @@ def test_real_dataset_deterministic_and_diffusion_training_steps(
     project_config.deterministic.direction_loss_weight = 0.0
     project_config.deterministic.speed_loss_weight = 0.0
     project_config.deterministic.vector_loss_weight = 0.0
+    project_config.deterministic.sea_high_wind_speed_loss_weight = 0.0
     zero_weight_loss = deterministic_module.training_step(batch, 0)
     logged = {name: value for name, value in training_calls}
     assert logged["train_vector_loss"] == 0.0
     assert logged["train_direction_loss"] == 0.0
     assert logged["train_speed_loss"] == 0.0
+    assert logged["train_sea_high_wind_speed_loss"] == 0.0
     assert torch.equal(zero_weight_loss, logged["train_base_loss"])
 
     diffusion_module = DiffusionLightningModule(
@@ -732,6 +775,7 @@ def test_validation_metrics_synchronize_across_ranks(
         "val_vector_loss",
         "val_direction_loss",
         "val_speed_loss",
+        "val_sea_high_wind_speed_loss",
     }
     assert all(kwargs.get("sync_dist") is True for _, kwargs in deterministic_calls)
     assert gradient_weights == [0.0, 0.0]
@@ -746,17 +790,21 @@ def test_validation_metrics_synchronize_across_ranks(
         + logged["val_direction_loss"]
         + logged["val_speed_loss"]
         + logged["val_vector_loss"]
+        + 0.5 * logged["val_sea_high_wind_speed_loss"]
     )
     assert isinstance(component_total, torch.Tensor)
     assert float(loss_value.detach()) == pytest.approx(float(component_total.detach()))
     deterministic.on_validation_epoch_end()
-    assert [name for name, _ in deterministic_calls[-4:]] == [
+    assert [name for name, _ in deterministic_calls[-7:]] == [
         "val_vector_rmse",
         "val_land_vector_rmse",
         "val_sea_vector_rmse",
         "val_normalized_rmse",
+        "val_sea_high_wind_vector_rmse",
+        "val_sea_high_wind_speed_rmse",
+        "val_sea_high_wind_cell_count",
     ]
-    assert all(kwargs["sync_dist"] is False for _, kwargs in deterministic_calls[-4:])
+    assert all(kwargs["sync_dist"] is False for _, kwargs in deterministic_calls[-7:])
     deterministic.on_validation_epoch_start()
     with pytest.raises(RuntimeError, match="Validation epoch produced no normalized wind elements"):
         deterministic.on_validation_epoch_end()
@@ -786,6 +834,8 @@ def test_validation_rmse_pools_elements_across_batches(
     statistics = compute_training_statistics(catalog)
     dataset = UVDownscalerDataset(catalog, "train", statistics)
     batch = torch.utils.data.default_collate([dataset[0], dataset[1]])
+    project_config.deterministic.sea_high_wind_start_mps = 0.0
+    project_config.deterministic.sea_high_wind_full_weight_mps = 1.0
     module = DeterministicLightningModule(project_config, statistics)
 
     class ZeroResidual(torch.nn.Module):
@@ -836,6 +886,42 @@ def test_validation_rmse_pools_elements_across_batches(
             / (2 * first_sea.sum() + second_sea.sum())
         ),
     }
+    high_first = first_physical_prediction.double()
+    high_second = second_physical_prediction.double()
+    target_first = batch["raw_target"][:1].double()
+    target_second = batch["raw_target"][1:].double()
+    target_speed_first = torch.linalg.vector_norm(target_first, dim=1)
+    target_speed_second = torch.linalg.vector_norm(target_second, dim=1)
+    high_first_mask = (~first_land) & (
+        target_speed_first >= project_config.deterministic.sea_high_wind_full_weight_mps
+    )
+    high_second_mask = (~second_land) & (
+        target_speed_second >= project_config.deterministic.sea_high_wind_full_weight_mps
+    )
+    high_count = 2 * high_first_mask.sum() + high_second_mask.sum()
+    high_vector_rmse = torch.sqrt(
+        (
+            2 * ((high_first - target_first).square().sum(dim=1) * high_first_mask).sum()
+            + (((high_second - target_second).square().sum(dim=1) * high_second_mask).sum())
+        )
+        / high_count
+    )
+    high_speed_rmse = torch.sqrt(
+        (
+            2
+            * (
+                (torch.linalg.vector_norm(high_first, dim=1) - target_speed_first).square()
+                * high_first_mask
+            ).sum()
+            + (
+                (
+                    (torch.linalg.vector_norm(high_second, dim=1) - target_speed_second).square()
+                    * high_second_mask
+                ).sum()
+            )
+        )
+        / high_count
+    )
     reduced_totals: list[torch.Tensor] = []
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -846,11 +932,23 @@ def test_validation_rmse_pools_elements_across_batches(
     )
     module.on_validation_epoch_end()
     assert len(reduced_totals) == 1
-    assert reduced_totals[0].shape == (8,)
+    assert reduced_totals[0].shape == (11,)
     torch.testing.assert_close(metrics["val_normalized_rmse"], expected.to(module.device))
     torch.testing.assert_close(metrics["val_vector_rmse"], expected_vector["all"])
     torch.testing.assert_close(metrics["val_land_vector_rmse"], expected_vector["land"])
     torch.testing.assert_close(metrics["val_sea_vector_rmse"], expected_vector["sea"])
+    torch.testing.assert_close(metrics["val_sea_high_wind_vector_rmse"], high_vector_rmse)
+    torch.testing.assert_close(metrics["val_sea_high_wind_speed_rmse"], high_speed_rmse)
+    torch.testing.assert_close(metrics["val_sea_high_wind_cell_count"], high_count.double())
+
+    project_config.deterministic.sea_high_wind_full_weight_mps = 1.0e6
+    metrics.clear()
+    module.on_validation_epoch_start()
+    module.validation_step(batch, 0)
+    module.on_validation_epoch_end()
+    assert torch.isnan(metrics["val_sea_high_wind_vector_rmse"])
+    assert torch.isnan(metrics["val_sea_high_wind_speed_rmse"])
+    assert metrics["val_sea_high_wind_cell_count"] == 0
 
 
 def test_diffusion_data_module_uses_independent_batch_size(

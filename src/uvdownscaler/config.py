@@ -87,6 +87,9 @@ class DeterministicConfig(TrainingStageConfig):
     direction_min_speed_mps: float = 0.5
     residual_orthogonality_weight: float = 0.01
     scale_identity_weight: float = 0.001
+    sea_high_wind_speed_loss_weight: float = 0.05
+    sea_high_wind_start_mps: float = 8.0
+    sea_high_wind_full_weight_mps: float = 12.0
 
     def __getattr__(self, name: str) -> Any:
         """Read the vector-loss default from pre-field Lightning checkpoints."""
@@ -97,6 +100,12 @@ class DeterministicConfig(TrainingStageConfig):
             return 0.0
         if name == "scale_identity_weight":
             return 0.0
+        if name == "sea_high_wind_speed_loss_weight":
+            return 0.0
+        if name == "sea_high_wind_start_mps":
+            return 8.0
+        if name == "sea_high_wind_full_weight_mps":
+            return 12.0
         raise AttributeError(f"{type(self).__name__} object has no attribute {name!r}")
 
 
@@ -315,6 +324,26 @@ def validate_config(config: ProjectConfig) -> None:
             or value < 0
         ):
             raise ConfigurationError(f"deterministic.{name} must be finite and non-negative.")
+    for name in (
+        "sea_high_wind_speed_loss_weight",
+        "sea_high_wind_start_mps",
+        "sea_high_wind_full_weight_mps",
+    ):
+        value = getattr(config.deterministic, name)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ConfigurationError(f"deterministic.{name} must be finite and non-negative.")
+    if (
+        config.deterministic.sea_high_wind_full_weight_mps
+        <= config.deterministic.sea_high_wind_start_mps
+    ):
+        raise ConfigurationError(
+            "deterministic.sea_high_wind_full_weight_mps must be greater than sea_high_wind_start_mps."
+        )
     if (
         not math.isfinite(config.deterministic.direction_loss_weight)
         or config.deterministic.direction_loss_weight < 0

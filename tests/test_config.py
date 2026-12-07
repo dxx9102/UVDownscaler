@@ -210,6 +210,9 @@ def test_deterministic_physical_loss_defaults_and_loading(tmp_path: Path) -> Non
     assert default_config.deterministic.direction_loss_weight == 0.0
     assert default_config.deterministic.speed_loss_weight == 0.0
     assert default_config.deterministic.direction_min_speed_mps == 0.5
+    assert default_config.deterministic.sea_high_wind_speed_loss_weight == 0.05
+    assert default_config.deterministic.sea_high_wind_start_mps == 8.0
+    assert default_config.deterministic.sea_high_wind_full_weight_mps == 12.0
     assert not hasattr(default_config.diffusion, "direction_loss_weight")
 
     yaml_path = tmp_path / "physical-loss.yaml"
@@ -219,7 +222,10 @@ def test_deterministic_physical_loss_defaults_and_loading(tmp_path: Path) -> Non
         "  vector_loss_weight: 0.02\n"
         "  direction_loss_weight: 0.03\n"
         "  speed_loss_weight: 0.04\n"
-        "  direction_min_speed_mps: 0.75\n",
+        "  direction_min_speed_mps: 0.75\n"
+        "  sea_high_wind_speed_loss_weight: 0.06\n"
+        "  sea_high_wind_start_mps: 7.5\n"
+        "  sea_high_wind_full_weight_mps: 13.0\n",
         encoding="utf-8",
     )
     loaded = load_config(yaml_path, environ={"UVDOWNSCALER_DATA_ROOT": "/tmp/data"})
@@ -227,6 +233,9 @@ def test_deterministic_physical_loss_defaults_and_loading(tmp_path: Path) -> Non
     assert loaded.deterministic.direction_loss_weight == 0.03
     assert loaded.deterministic.speed_loss_weight == 0.04
     assert loaded.deterministic.direction_min_speed_mps == 0.75
+    assert loaded.deterministic.sea_high_wind_speed_loss_weight == 0.06
+    assert loaded.deterministic.sea_high_wind_start_mps == 7.5
+    assert loaded.deterministic.sea_high_wind_full_weight_mps == 13.0
 
     overrides = _parse_overrides(
         [
@@ -234,6 +243,9 @@ def test_deterministic_physical_loss_defaults_and_loading(tmp_path: Path) -> Non
             "deterministic.direction_loss_weight=0.05",
             "deterministic.speed_loss_weight=0.1",
             "deterministic.direction_min_speed_mps=0.8",
+            "deterministic.sea_high_wind_speed_loss_weight=0.07",
+            "deterministic.sea_high_wind_start_mps=7.0",
+            "deterministic.sea_high_wind_full_weight_mps=14.0",
         ]
     )
     overridden = load_config(
@@ -245,6 +257,9 @@ def test_deterministic_physical_loss_defaults_and_loading(tmp_path: Path) -> Non
     assert overridden.deterministic.direction_loss_weight == 0.05
     assert overridden.deterministic.speed_loss_weight == 0.1
     assert overridden.deterministic.direction_min_speed_mps == 0.8
+    assert overridden.deterministic.sea_high_wind_speed_loss_weight == 0.07
+    assert overridden.deterministic.sea_high_wind_start_mps == 7.0
+    assert overridden.deterministic.sea_high_wind_full_weight_mps == 14.0
 
 
 def test_deterministic_config_reads_legacy_missing_vector_loss_weight() -> None:
@@ -255,6 +270,16 @@ def test_deterministic_config_reads_legacy_missing_vector_loss_weight() -> None:
     legacy_config_with_missing_field = cast(Any, legacy_config)
     with pytest.raises(AttributeError, match="missing_field"):
         _ = legacy_config_with_missing_field.missing_field
+
+
+def test_deterministic_config_reads_legacy_missing_high_wind_fields() -> None:
+    legacy_config = DeterministicConfig()
+    del legacy_config.sea_high_wind_speed_loss_weight
+    del legacy_config.sea_high_wind_start_mps
+    del legacy_config.sea_high_wind_full_weight_mps
+    assert legacy_config.sea_high_wind_speed_loss_weight == 0.0
+    assert legacy_config.sea_high_wind_start_mps == 8.0
+    assert legacy_config.sea_high_wind_full_weight_mps == 12.0
 
 
 @pytest.mark.parametrize(
@@ -272,6 +297,22 @@ def test_deterministic_config_reads_legacy_missing_vector_loss_weight() -> None:
         ("direction_min_speed_mps", 0.0, "direction_min_speed_mps"),
         ("direction_min_speed_mps", -0.5, "direction_min_speed_mps"),
         ("direction_min_speed_mps", float("inf"), "direction_min_speed_mps"),
+        ("sea_high_wind_speed_loss_weight", -0.1, "sea_high_wind_speed_loss_weight"),
+        ("sea_high_wind_speed_loss_weight", True, "sea_high_wind_speed_loss_weight"),
+        ("sea_high_wind_speed_loss_weight", "0.1", "sea_high_wind_speed_loss_weight"),
+        ("sea_high_wind_speed_loss_weight", float("inf"), "sea_high_wind_speed_loss_weight"),
+        ("sea_high_wind_speed_loss_weight", float("nan"), "sea_high_wind_speed_loss_weight"),
+        ("sea_high_wind_start_mps", float("nan"), "sea_high_wind_start_mps"),
+        ("sea_high_wind_start_mps", "8", "sea_high_wind_start_mps"),
+        ("sea_high_wind_start_mps", True, "sea_high_wind_start_mps"),
+        ("sea_high_wind_start_mps", float("inf"), "sea_high_wind_start_mps"),
+        ("sea_high_wind_start_mps", -1.0, "sea_high_wind_start_mps"),
+        ("sea_high_wind_full_weight_mps", "12", "sea_high_wind_full_weight_mps"),
+        ("sea_high_wind_full_weight_mps", True, "sea_high_wind_full_weight_mps"),
+        ("sea_high_wind_full_weight_mps", float("inf"), "sea_high_wind_full_weight_mps"),
+        ("sea_high_wind_full_weight_mps", float("nan"), "sea_high_wind_full_weight_mps"),
+        ("sea_high_wind_full_weight_mps", -1.0, "sea_high_wind_full_weight_mps"),
+        ("sea_high_wind_full_weight_mps", 7.0, "sea_high_wind_full_weight_mps"),
     ],
 )
 def test_deterministic_physical_loss_validation(

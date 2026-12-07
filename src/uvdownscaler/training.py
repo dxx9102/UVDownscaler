@@ -145,6 +145,9 @@ class DeterministicLightningModule(L.LightningModule):
         self._validation_element_count = 0
         self._validation_vector_squared_error = {"all": 0.0, "land": 0.0, "sea": 0.0}
         self._validation_vector_cell_count = {"all": 0.0, "land": 0.0, "sea": 0.0}
+        self._validation_sea_high_wind_vector_squared_error = 0.0
+        self._validation_sea_high_wind_speed_squared_error = 0.0
+        self._validation_sea_high_wind_cell_count = 0.0
         self.save_hyperparameters(ignore=["statistics"])
 
     def _model_input(self, batch: dict[str, Tensor]) -> Tensor:
@@ -162,6 +165,7 @@ class DeterministicLightningModule(L.LightningModule):
             self.config.deterministic.vector_loss_weight > 0
             or self.config.deterministic.direction_loss_weight > 0
             or self.config.deterministic.speed_loss_weight > 0
+            or self.config.deterministic.sea_high_wind_speed_loss_weight > 0
         )
         physical_prediction = None
         if use_physical_losses:
@@ -192,6 +196,9 @@ class DeterministicLightningModule(L.LightningModule):
             head_mode=self.config.model.deterministic_head_mode,
             residual_orthogonality_weight=self.config.deterministic.residual_orthogonality_weight,
             scale_identity_weight=self.config.deterministic.scale_identity_weight,
+            sea_high_wind_speed_loss_weight=self.config.deterministic.sea_high_wind_speed_loss_weight,
+            sea_high_wind_start_mps=self.config.deterministic.sea_high_wind_start_mps,
+            sea_high_wind_full_weight_mps=self.config.deterministic.sea_high_wind_full_weight_mps,
         )
 
     def training_step(self, batch: dict[str, Tensor], batch_index: int) -> Tensor:
@@ -210,6 +217,11 @@ class DeterministicLightningModule(L.LightningModule):
         self.log("train_vector_loss", breakdown.vector, batch_size=batch_size)
         self.log("train_direction_loss", breakdown.direction, batch_size=batch_size)
         self.log("train_speed_loss", breakdown.speed, batch_size=batch_size)
+        self.log(
+            "train_sea_high_wind_speed_loss",
+            breakdown.sea_high_wind_speed,
+            batch_size=batch_size,
+        )
         if self.config.model.deterministic_head_mode == "scale_residual":
             self.log(
                 "train_residual_orthogonality_loss",
@@ -264,6 +276,20 @@ class DeterministicLightningModule(L.LightningModule):
         squared_vector_error = physical_error.square().sum(dim=1, keepdim=True)
         land_valid = (batch["mask"][:, :1] > 0.5).to(squared_vector_error.dtype)
         sea_valid = 1.0 - land_valid
+        target_speed = torch.linalg.vector_norm(batch["raw_target"].double(), dim=1, keepdim=True)
+        high_wind_valid = sea_valid * (
+            target_speed >= self.config.deterministic.sea_high_wind_full_weight_mps
+        ).to(sea_valid.dtype)
+        prediction_speed = torch.linalg.vector_norm(
+            physical_prediction.double(), dim=1, keepdim=True
+        )
+        self._validation_sea_high_wind_vector_squared_error += float(
+            (squared_vector_error * high_wind_valid).sum().item()
+        )
+        self._validation_sea_high_wind_speed_squared_error += float(
+            ((prediction_speed - target_speed).square() * high_wind_valid).sum().item()
+        )
+        self._validation_sea_high_wind_cell_count += float(high_wind_valid.sum().item())
         all_valid = torch.ones_like(land_valid)
         for region, validity in (
             ("all", all_valid),
@@ -303,6 +329,12 @@ class DeterministicLightningModule(L.LightningModule):
         self.log(
             "val_speed_loss",
             breakdown.speed,
+            batch_size=batch_size,
+            sync_dist=True,
+        )
+        self.log(
+            "val_sea_high_wind_speed_loss",
+            breakdown.sea_high_wind_speed,
             batch_size=batch_size,
             sync_dist=True,
         )
@@ -364,6 +396,9 @@ class DeterministicLightningModule(L.LightningModule):
         self._validation_element_count = 0
         self._validation_vector_squared_error = {"all": 0.0, "land": 0.0, "sea": 0.0}
         self._validation_vector_cell_count = {"all": 0.0, "land": 0.0, "sea": 0.0}
+        self._validation_sea_high_wind_vector_squared_error = 0.0
+        self._validation_sea_high_wind_speed_squared_error = 0.0
+        self._validation_sea_high_wind_cell_count = 0.0
 
     def on_validation_epoch_end(self) -> None:
         totals = torch.tensor(
@@ -376,6 +411,9 @@ class DeterministicLightningModule(L.LightningModule):
                 self._validation_vector_cell_count["all"],
                 self._validation_vector_cell_count["land"],
                 self._validation_vector_cell_count["sea"],
+                self._validation_sea_high_wind_vector_squared_error,
+                self._validation_sea_high_wind_speed_squared_error,
+                self._validation_sea_high_wind_cell_count,
             ],
             dtype=torch.float64,
             device=self.device,
@@ -390,10 +428,24 @@ class DeterministicLightningModule(L.LightningModule):
         all_vector_rmse = torch.sqrt(totals[2] / totals[5])
         land_vector_rmse = torch.sqrt(totals[3] / totals[6])
         sea_vector_rmse = torch.sqrt(totals[4] / totals[7])
+        high_count = totals[10]
+        high_vector_rmse = torch.where(
+            high_count > 0,
+            torch.sqrt(totals[8] / high_count),
+            torch.full_like(high_count, float("nan")),
+        )
+        high_speed_rmse = torch.where(
+            high_count > 0,
+            torch.sqrt(totals[9] / high_count),
+            torch.full_like(high_count, float("nan")),
+        )
         self.log("val_vector_rmse", all_vector_rmse, prog_bar=True, sync_dist=False)
         self.log("val_land_vector_rmse", land_vector_rmse, sync_dist=False)
         self.log("val_sea_vector_rmse", sea_vector_rmse, sync_dist=False)
         self.log("val_normalized_rmse", normalized_rmse, sync_dist=False)
+        self.log("val_sea_high_wind_vector_rmse", high_vector_rmse, sync_dist=False)
+        self.log("val_sea_high_wind_speed_rmse", high_speed_rmse, sync_dist=False)
+        self.log("val_sea_high_wind_cell_count", high_count, sync_dist=False)
 
     def configure_optimizers(self) -> Any:
         return _optimizer_and_scheduler(

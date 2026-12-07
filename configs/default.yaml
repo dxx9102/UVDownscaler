@@ -34,6 +34,9 @@ deterministic:
   direction_min_speed_mps: 0.5
   residual_orthogonality_weight: 0.01
   scale_identity_weight: 0.001
+  sea_high_wind_speed_loss_weight: 0.05
+  sea_high_wind_start_mps: 8.0
+  sea_high_wind_full_weight_mps: 12.0
 
 diffusion:
   train_batch_size: 1

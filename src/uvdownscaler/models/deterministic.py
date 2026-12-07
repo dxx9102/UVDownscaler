@@ -303,6 +303,34 @@ def wind_speed_loss(prediction: Tensor, target: Tensor, validity: Tensor) -> Ten
     return (pointwise * valid).sum() / valid.sum().clamp_min(1.0)
 
 
+def sea_high_wind_speed_loss(
+    prediction: Tensor,
+    target: Tensor,
+    sea_validity: Tensor,
+    *,
+    start_mps: float,
+    full_weight_mps: float,
+    scale_mps: float,
+) -> Tensor:
+    """Return a smooth, target-speed-weighted sea high-wind radial MSE."""
+
+    if not all(math.isfinite(value) for value in (start_mps, full_weight_mps, scale_mps)):
+        raise ValueError("High-wind thresholds and scale must be finite.")
+    if full_weight_mps <= start_mps or scale_mps <= 0 or start_mps < 0:
+        raise ValueError("High-wind full threshold must exceed start and scale must be positive.")
+    prediction_speed = torch.linalg.vector_norm(prediction, dim=1, keepdim=True)
+    target_speed = torch.linalg.vector_norm(target, dim=1, keepdim=True)
+    t = ((target_speed - start_mps) / (full_weight_mps - start_mps)).clamp(0.0, 1.0)
+    weight = sea_validity * t.square() * (3.0 - 2.0 * t)
+    squared_error = (prediction_speed - target_speed).square()
+    denominator = weight.sum()
+    numerator = (weight * squared_error).sum()
+    normalized = numerator / (denominator * scale_mps**2).clamp_min(
+        torch.finfo(numerator.dtype).tiny
+    )
+    return torch.where(denominator > 0, normalized, numerator * 0.0)
+
+
 def wind_vector_loss(
     prediction: Tensor,
     target: Tensor,
@@ -365,6 +393,7 @@ class DeterministicLossBreakdown:
     land_scale_std: Tensor
     sea_scale_mean: Tensor
     sea_scale_std: Tensor
+    sea_high_wind_speed: Tensor
 
 
 def deterministic_loss_breakdown(
@@ -384,6 +413,9 @@ def deterministic_loss_breakdown(
     head_mode: str = "residual",
     residual_orthogonality_weight: float = 0.0,
     scale_identity_weight: float = 0.0,
+    sea_high_wind_speed_loss_weight: float = 0.0,
+    sea_high_wind_start_mps: float = 8.0,
+    sea_high_wind_full_weight_mps: float = 12.0,
 ) -> DeterministicLossBreakdown:
     """Compute base and optional physical losses for land and sea regions."""
 
@@ -418,7 +450,13 @@ def deterministic_loss_breakdown(
     sea_direction = zero
     land_speed = zero
     sea_speed = zero
-    if vector_loss_weight > 0 or direction_loss_weight > 0 or speed_loss_weight > 0:
+    sea_high_wind = zero
+    if (
+        vector_loss_weight > 0
+        or direction_loss_weight > 0
+        or speed_loss_weight > 0
+        or sea_high_wind_speed_loss_weight > 0
+    ):
         if physical_prediction is None or physical_target is None:
             raise ValueError("Physical prediction and target are required for physical losses.")
         if vector_loss_weight > 0:
@@ -452,6 +490,17 @@ def deterministic_loss_breakdown(
         if speed_loss_weight > 0:
             land_speed = wind_speed_loss(physical_prediction, physical_target, land_valid)
             sea_speed = wind_speed_loss(physical_prediction, physical_target, sea_valid)
+        if sea_high_wind_speed_loss_weight > 0:
+            if vector_scale_mps is None:
+                raise ValueError("Vector loss scale_mps is required for high-wind loss.")
+            sea_high_wind = sea_high_wind_speed_loss(
+                physical_prediction,
+                physical_target,
+                sea_valid,
+                start_mps=sea_high_wind_start_mps,
+                full_weight_mps=sea_high_wind_full_weight_mps,
+                scale_mps=vector_scale_mps,
+            )
     base_loss = 0.5 * (land_base + sea_base)
     vector_loss = 0.5 * (land_vector + sea_vector)
     direction_loss = 0.5 * (land_direction + sea_direction)
@@ -524,6 +573,7 @@ def deterministic_loss_breakdown(
         + speed_loss_weight * sea_speed
         + residual_orthogonality_weight * sea_orth
         + scale_identity_weight * sea_identity
+        + sea_high_wind_speed_loss_weight * sea_high_wind
     )
     total = (
         base_loss
@@ -532,6 +582,7 @@ def deterministic_loss_breakdown(
         + speed_loss_weight * speed_loss
         + residual_orthogonality_weight * orthogonality
         + scale_identity_weight * identity
+        + 0.5 * sea_high_wind_speed_loss_weight * sea_high_wind
     )
     return DeterministicLossBreakdown(
         total=total,
@@ -551,6 +602,7 @@ def deterministic_loss_breakdown(
         land_scale_std=land_scale_std,
         sea_scale_mean=sea_scale_mean,
         sea_scale_std=sea_scale_std,
+        sea_high_wind_speed=sea_high_wind_speed_loss_weight * sea_high_wind,
     )
 
 
@@ -571,6 +623,9 @@ def deterministic_loss(
     head_mode: str = "residual",
     residual_orthogonality_weight: float = 0.0,
     scale_identity_weight: float = 0.0,
+    sea_high_wind_speed_loss_weight: float = 0.0,
+    sea_high_wind_start_mps: float = 8.0,
+    sea_high_wind_full_weight_mps: float = 12.0,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Return total, land, and sea losses with equal head weighting."""
 
@@ -590,5 +645,8 @@ def deterministic_loss(
         head_mode=head_mode,
         residual_orthogonality_weight=residual_orthogonality_weight,
         scale_identity_weight=scale_identity_weight,
+        sea_high_wind_speed_loss_weight=sea_high_wind_speed_loss_weight,
+        sea_high_wind_start_mps=sea_high_wind_start_mps,
+        sea_high_wind_full_weight_mps=sea_high_wind_full_weight_mps,
     )
     return breakdown.total, breakdown.land, breakdown.sea
