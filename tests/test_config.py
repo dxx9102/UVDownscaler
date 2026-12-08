@@ -136,6 +136,8 @@ def test_scale_regularizer_weights_require_finite_nonnegative_numbers(
 
 
 def test_deterministic_head_mode_validation(project_config: ProjectConfig) -> None:
+    project_config.model.deterministic_head_mode = "sea_scale_residual"
+    validate_config(project_config)
     project_config.model.deterministic_head_mode = "unknown"
     with pytest.raises(ConfigurationError, match="deterministic_head_mode"):
         validate_config(project_config)

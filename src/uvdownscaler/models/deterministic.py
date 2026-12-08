@@ -188,8 +188,11 @@ class DeterministicUNet(nn.Module):
         deterministic_head_mode: str = "residual",
     ) -> None:
         super().__init__()
-        if deterministic_head_mode not in {"residual", "scale_residual"}:
-            raise ValueError("deterministic_head_mode must be 'residual' or 'scale_residual'.")
+        if deterministic_head_mode not in {"residual", "scale_residual", "sea_scale_residual"}:
+            raise ValueError(
+                "deterministic_head_mode must be 'residual', 'scale_residual', or "
+                "'sea_scale_residual'."
+            )
         self.deterministic_head_mode = deterministic_head_mode
         self.base_channels = base_channels
         self.depth = depth
@@ -207,15 +210,20 @@ class DeterministicUNet(nn.Module):
         self.sea_head = nn.Conv2d(base_channels, 2, kernel_size=1)
         self.land_scale_head: nn.Conv2d | None = None
         self.sea_scale_head: nn.Conv2d | None = None
-        if deterministic_head_mode == "scale_residual":
-            self.land_scale_head = nn.Conv2d(base_channels, 1, kernel_size=1)
-            self.sea_scale_head = nn.Conv2d(base_channels, 1, kernel_size=1)
-            land_scale_head = cast(nn.Conv2d, self.land_scale_head)
-            sea_scale_head = cast(nn.Conv2d, self.sea_scale_head)
-            nn.init.zeros_(land_scale_head.weight)
-            nn.init.zeros_(cast(Tensor, land_scale_head.bias))
-            nn.init.zeros_(sea_scale_head.weight)
-            nn.init.zeros_(cast(Tensor, sea_scale_head.bias))
+        if deterministic_head_mode in {"scale_residual", "sea_scale_residual"}:
+            if deterministic_head_mode == "sea_scale_residual":
+                self.sea_scale_head = nn.Conv2d(base_channels, 1, kernel_size=1)
+                nn.init.zeros_(self.sea_scale_head.weight)
+                nn.init.zeros_(cast(Tensor, self.sea_scale_head.bias))
+            else:
+                self.land_scale_head = nn.Conv2d(base_channels, 1, kernel_size=1)
+                self.sea_scale_head = nn.Conv2d(base_channels, 1, kernel_size=1)
+                land_scale_head = cast(nn.Conv2d, self.land_scale_head)
+                sea_scale_head = cast(nn.Conv2d, self.sea_scale_head)
+                nn.init.zeros_(land_scale_head.weight)
+                nn.init.zeros_(cast(Tensor, land_scale_head.bias))
+                nn.init.zeros_(sea_scale_head.weight)
+                nn.init.zeros_(cast(Tensor, sea_scale_head.bias))
 
     def forward(self, inputs: Tensor, time_features: Tensor) -> Tensor:
         """Return residuals, and in scale mode append one scalar scale head per region."""
@@ -227,6 +235,9 @@ class DeterministicUNet(nn.Module):
             result = torch.cat(
                 (result, self.land_scale_head(shared), self.sea_scale_head(shared)), dim=1
             )
+        elif self.deterministic_head_mode == "sea_scale_residual":
+            assert self.sea_scale_head is not None
+            result = torch.cat((result, self.sea_scale_head(shared)), dim=1)
         return result
 
 
@@ -245,9 +256,17 @@ def compose_deterministic(
 ) -> Tensor:
     """Select land/sea heads and compose ``baseline * scale + residual``."""
 
-    expected_channels = 4 if head_mode == "residual" else 6 if head_mode == "scale_residual" else -1
+    expected_channels = (
+        4
+        if head_mode == "residual"
+        else 6
+        if head_mode == "scale_residual"
+        else 5
+        if head_mode == "sea_scale_residual"
+        else -1
+    )
     if expected_channels < 0:
-        raise ValueError("head_mode must be 'residual' or 'scale_residual'.")
+        raise ValueError("head_mode must be residual, scale_residual, or sea_scale_residual.")
     if residual.ndim != 4 or residual.shape[1] != expected_channels:
         raise ValueError(
             f"residual must have {expected_channels} channels, found {tuple(residual.shape)}."
@@ -264,6 +283,11 @@ def compose_deterministic(
         sea_scale = 1.0 + residual[:, 5:6]
         scale = torch.where(mask > 0.5, land_scale, sea_scale)
         return scale * baseline + selected
+    if head_mode == "sea_scale_residual":
+        sea_scale = 1.0 + residual[:, 4:5]
+        return torch.where(
+            mask > 0.5, baseline + land_selected, sea_scale * baseline + sea_selected
+        )
     return baseline + selected
 
 
@@ -419,9 +443,9 @@ def deterministic_loss_breakdown(
 ) -> DeterministicLossBreakdown:
     """Compute base and optional physical losses for land and sea regions."""
 
-    if head_mode not in {"residual", "scale_residual"}:
-        raise ValueError("head_mode must be 'residual' or 'scale_residual'.")
-    if head_mode == "scale_residual":
+    if head_mode not in {"residual", "scale_residual", "sea_scale_residual"}:
+        raise ValueError("head_mode must be residual, scale_residual, or sea_scale_residual.")
+    if head_mode in {"scale_residual", "sea_scale_residual"}:
         if baseline is None:
             raise ValueError("baseline is required for scale_residual loss.")
         selected_prediction = compose_deterministic(
@@ -517,11 +541,15 @@ def deterministic_loss_breakdown(
     land_scale_std = zero
     sea_scale_mean = zero
     sea_scale_std = zero
-    if head_mode == "scale_residual":
+    if head_mode in {"scale_residual", "sea_scale_residual"}:
         land_residual = residual_prediction[:, :2]
         sea_residual = residual_prediction[:, 2:4]
-        land_scale_delta = residual_prediction[:, 4:5]
-        sea_scale_delta = residual_prediction[:, 5:6]
+        if head_mode == "scale_residual":
+            land_scale_delta = residual_prediction[:, 4:5]
+            sea_scale_delta = residual_prediction[:, 5:6]
+        else:
+            land_scale_delta = torch.zeros_like(residual_prediction[:, 4:5])
+            sea_scale_delta = residual_prediction[:, 4:5]
         assert baseline is not None
         denominator = baseline.square().sum(dim=1, keepdim=True).clamp_min(1.0e-6)
         land_orth = (land_residual * baseline).sum(dim=1, keepdim=True).square() / denominator
@@ -534,8 +562,12 @@ def deterministic_loss_breakdown(
         sea_orth = region_mean(sea_orth, sea_valid)
         land_identity = region_mean(land_scale_delta.square(), land_valid)
         sea_identity = region_mean(sea_scale_delta.square(), sea_valid)
-        orthogonality = 0.5 * (land_orth + sea_orth)
-        identity = 0.5 * (land_identity + sea_identity)
+        if head_mode == "sea_scale_residual":
+            orthogonality = 0.5 * sea_orth
+            identity = 0.5 * sea_identity
+        else:
+            orthogonality = 0.5 * (land_orth + sea_orth)
+            identity = 0.5 * (land_identity + sea_identity)
         selected_scale_delta = torch.where(mask > 0.5, land_scale_delta, sea_scale_delta)
         selected_scale = 1.0 + selected_scale_delta
         scale_mean = selected_scale.mean()
@@ -563,8 +595,8 @@ def deterministic_loss_breakdown(
         + vector_loss_weight * land_vector
         + direction_loss_weight * land_direction
         + speed_loss_weight * land_speed
-        + residual_orthogonality_weight * land_orth
-        + scale_identity_weight * land_identity
+        + (0.0 if head_mode == "sea_scale_residual" else residual_orthogonality_weight) * land_orth
+        + (0.0 if head_mode == "sea_scale_residual" else scale_identity_weight) * land_identity
     )
     sea_loss = (
         sea_base

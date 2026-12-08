@@ -311,9 +311,13 @@ def validate_config(config: ProjectConfig) -> None:
         )
     if not isinstance(
         config.model.deterministic_head_mode, str
-    ) or config.model.deterministic_head_mode not in {"residual", "scale_residual"}:
+    ) or config.model.deterministic_head_mode not in {
+        "residual",
+        "scale_residual",
+        "sea_scale_residual",
+    }:
         raise ConfigurationError(
-            "model.deterministic_head_mode must be residual or scale_residual."
+            "model.deterministic_head_mode must be residual, scale_residual, or sea_scale_residual."
         )
     for name in ("residual_orthogonality_weight", "scale_identity_weight"):
         value = getattr(config.deterministic, name)

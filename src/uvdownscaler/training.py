@@ -222,7 +222,7 @@ class DeterministicLightningModule(L.LightningModule):
             breakdown.sea_high_wind_speed,
             batch_size=batch_size,
         )
-        if self.config.model.deterministic_head_mode == "scale_residual":
+        if self.config.model.deterministic_head_mode in {"scale_residual", "sea_scale_residual"}:
             self.log(
                 "train_residual_orthogonality_loss",
                 breakdown.residual_orthogonality,
@@ -338,7 +338,7 @@ class DeterministicLightningModule(L.LightningModule):
             batch_size=batch_size,
             sync_dist=True,
         )
-        if self.config.model.deterministic_head_mode == "scale_residual":
+        if self.config.model.deterministic_head_mode in {"scale_residual", "sea_scale_residual"}:
             self.log(
                 "val_residual_orthogonality_loss",
                 breakdown.residual_orthogonality,

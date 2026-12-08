@@ -33,6 +33,7 @@ from uvdownscaler.inference import (
 from uvdownscaler.models.deterministic import DeterministicUNet
 from uvdownscaler.models.diffusion import EDMPrecond
 from uvdownscaler.prediction import predict_split
+from uvdownscaler.training import deterministic_physical_prediction
 
 
 def test_checkpoint_roundtrip_and_stage_mismatch(
@@ -107,6 +108,33 @@ def test_checkpoint_roundtrip_and_stage_mismatch(
     torch.save(payload, corrupt)
     with pytest.raises(CheckpointCompatibilityError, match="schema"):
         load_checkpoint_payload(corrupt)
+
+
+def test_sea_scale_residual_deterministic_checkpoint_roundtrip_prediction(
+    project_config: ProjectConfig, tmp_path: Path
+) -> None:
+    project_config.model.deterministic_head_mode = "sea_scale_residual"
+    catalog = NetCDFCatalog(project_config)
+    stats = compute_training_statistics(catalog)
+    model = DeterministicUNet(
+        base_channels=4, depth=2, deterministic_head_mode="sea_scale_residual"
+    )
+    path = save_checkpoint_bundle(
+        tmp_path / "sea-scale-deterministic.ckpt",
+        stage="deterministic",
+        model=model,
+        config=project_config,
+        statistics=stats,
+        latitude=catalog.high_lat,
+        longitude=catalog.high_lon,
+    )
+    loaded, _, payload = load_checkpoint_bundle(path, "deterministic")
+    assert payload["model_config"]["deterministic_head_mode"] == "sea_scale_residual"
+    assert isinstance(loaded, DeterministicUNet)
+    inputs = torch.randn(1, 8, 9, 15)
+    times = torch.randn(1, 4)
+    with torch.no_grad():
+        torch.testing.assert_close(model(inputs, times), loaded(inputs, times))
 
 
 def test_nondefault_time_embedding_dimension_checkpoint_roundtrip(
@@ -430,14 +458,15 @@ def test_diffusion_prediction_member_fields(
     )
 
 
+@pytest.mark.parametrize("head_mode", ["scale_residual", "sea_scale_residual"])
 def test_diffusion_bundle_keeps_independent_embedded_deterministic_config(
-    project_config: ProjectConfig, tmp_path: Path
+    project_config: ProjectConfig, tmp_path: Path, head_mode: str
 ) -> None:
     catalog = NetCDFCatalog(project_config)
     stats = compute_training_statistics(catalog)
     project_config.model.base_channels = 8
     project_config.model.depth = 3
-    embedded = DeterministicUNet(base_channels=4, depth=2, deterministic_head_mode="scale_residual")
+    embedded = DeterministicUNet(base_channels=4, depth=2, deterministic_head_mode=head_mode)
     denoiser = EDMPrecond(sigma_data=1.0, base_channels=8, depth=3)
     path = save_checkpoint_bundle(
         tmp_path / "independent-diffusion.ckpt",
@@ -454,7 +483,7 @@ def test_diffusion_bundle_keeps_independent_embedded_deterministic_config(
     assert payload["model_config"]["base_channels"] == 8
     assert payload["deterministic_model_config"]["base_channels"] == 4
     assert payload["deterministic_model_config"]["depth"] == 2
-    assert payload["deterministic_model_config"]["deterministic_head_mode"] == "scale_residual"
+    assert payload["deterministic_model_config"]["deterministic_head_mode"] == head_mode
     loaded, _, _ = load_checkpoint_bundle(path, "diffusion")
     assert isinstance(loaded, EDMPrecond)
     inference = WindInference(
@@ -473,7 +502,7 @@ def test_diffusion_bundle_keeps_independent_embedded_deterministic_config(
         project_config,
     )
     assert inference.deterministic is not None
-    assert inference.deterministic.deterministic_head_mode == "scale_residual"
+    assert inference.deterministic.deterministic_head_mode == head_mode
     batch = {
         "wind": torch.zeros(1, 3, 2, 5, 7),
         "terrain": torch.zeros(1, 1, 5, 7),
@@ -484,6 +513,11 @@ def test_diffusion_bundle_keeps_independent_embedded_deterministic_config(
     physical, total_correction = inference.deterministic_prediction(batch)
     assert physical.shape == (1, 2, 5, 7)
     assert total_correction.shape == (1, 2, 5, 7)
+    expected_physical, expected_correction = deterministic_physical_prediction(
+        embedded.eval(), batch, stats
+    )
+    torch.testing.assert_close(physical, expected_physical)
+    torch.testing.assert_close(total_correction, expected_correction)
 
 
 def test_old_deterministic_bundle_without_head_mode_loads_as_residual(

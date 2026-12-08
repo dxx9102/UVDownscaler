@@ -155,6 +155,129 @@ def test_scale_residual_head_zero_initialization_and_composition() -> None:
     )
 
 
+def test_sea_scale_residual_head_composes_land_and_sea_with_five_channels() -> None:
+    model = DeterministicUNet(
+        base_channels=4, depth=2, deterministic_head_mode="sea_scale_residual"
+    )
+    output = model(torch.randn(1, 8, 9, 11), torch.randn(1, 4))
+    assert output.shape == (1, 5, 9, 11)
+    torch.testing.assert_close(output[:, 4:], torch.zeros_like(output[:, 4:]))
+    baseline = torch.ones(1, 2, 1, 4)
+    prediction = torch.tensor(
+        [
+            [
+                [[2.0, 3.0, 4.0, 5.0]],
+                [[6.0, 7.0, 8.0, 9.0]],
+                [[10.0, 11.0, 12.0, 13.0]],
+                [[14.0, 15.0, 16.0, 17.0]],
+                [[0.5, 0.5, 0.5, 0.5]],
+            ]
+        ]
+    )
+    mask = torch.tensor([[[[1.0, 1.0, 0.0, 0.0]]]])
+    composed = compose_deterministic(baseline, prediction, mask, head_mode="sea_scale_residual")
+    torch.testing.assert_close(
+        composed, torch.tensor([[[[3.0, 4.0, 13.5, 14.5]], [[7.0, 8.0, 17.5, 18.5]]]])
+    )
+
+
+def test_sea_scale_residual_regularizers_only_use_sea_and_are_differentiable() -> None:
+    prediction = torch.zeros(1, 5, 1, 2, requires_grad=True)
+    prediction.data[:, 0, 0, 0] = 1.0
+    prediction.data[:, 4, 0, 1] = 0.5
+    baseline = torch.ones(1, 2, 1, 2)
+    target = torch.zeros_like(baseline)
+    mask = torch.tensor([[[[1.0, 0.0]]]])
+    breakdown = deterministic_loss_breakdown(
+        prediction,
+        target,
+        mask,
+        baseline=baseline,
+        head_mode="sea_scale_residual",
+        residual_orthogonality_weight=1.0,
+        scale_identity_weight=1.0,
+    )
+    assert breakdown.land_scale_mean.item() == pytest.approx(1.0)
+    assert breakdown.land_scale_std.item() == pytest.approx(0.0)
+    assert breakdown.residual_orthogonality_raw.item() == pytest.approx(0.0)
+    assert breakdown.scale_identity_raw.item() == pytest.approx(0.125)
+    without_regularizers = deterministic_loss_breakdown(
+        prediction.detach(), target, mask, baseline=baseline, head_mode="sea_scale_residual"
+    )
+    torch.testing.assert_close(breakdown.land, without_regularizers.land)
+    assert breakdown.total.item() == pytest.approx(breakdown.base.item() + 0.125)
+    breakdown.total.backward()
+    assert prediction.grad is not None and torch.isfinite(prediction.grad).all()
+
+
+@pytest.mark.parametrize("mask_value", [0.0, 1.0])
+def test_sea_scale_residual_single_region_and_zero_baseline(mask_value: float) -> None:
+    prediction = torch.zeros(1, 5, 2, 2, requires_grad=True)
+    prediction.data[:, 4] = 0.5
+    baseline = torch.zeros(1, 2, 2, 2)
+    target = torch.ones_like(baseline)
+    mask = torch.full((1, 1, 2, 2), mask_value)
+    composed = compose_deterministic(baseline, prediction, mask, head_mode="sea_scale_residual")
+    torch.testing.assert_close(composed, torch.zeros_like(composed))
+    loss = deterministic_loss_breakdown(
+        prediction, target, mask, baseline=baseline, head_mode="sea_scale_residual"
+    ).total
+    loss.backward()
+    assert prediction.grad is not None and torch.isfinite(prediction.grad).all()
+
+
+def test_sea_scale_residual_rejects_wrong_channel_count() -> None:
+    with pytest.raises(ValueError, match="5 channels"):
+        compose_deterministic(
+            torch.zeros(1, 2, 2, 2),
+            torch.zeros(1, 4, 2, 2),
+            torch.zeros(1, 1, 2, 2),
+            head_mode="sea_scale_residual",
+        )
+
+
+def test_sea_scale_residual_nonzero_sea_orthogonality_has_half_region_weight() -> None:
+    prediction = torch.zeros(1, 5, 1, 2)
+    prediction[:, 2, :, 1] = 1.0
+    baseline = torch.ones(1, 2, 1, 2)
+    mask = torch.tensor([[[[1.0, 0.0]]]])
+    breakdown = deterministic_loss_breakdown(
+        prediction,
+        torch.zeros_like(baseline),
+        mask,
+        baseline=baseline,
+        head_mode="sea_scale_residual",
+        residual_orthogonality_weight=2.0,
+    )
+    # The region value is 0.5, and the total uses the original 0.5 sea weight.
+    assert breakdown.residual_orthogonality_raw.item() == pytest.approx(0.25)
+    assert breakdown.residual_orthogonality.item() == pytest.approx(0.5)
+
+
+def test_sea_scale_residual_head_parameters_receive_nonzero_gradients() -> None:
+    model = DeterministicUNet(
+        base_channels=4, depth=2, deterministic_head_mode="sea_scale_residual"
+    )
+    inputs = torch.randn(1, 8, 9, 11)
+    output = model(inputs, torch.zeros(1, 4))
+    baseline = torch.ones(1, 2, 9, 11)
+    target = torch.zeros_like(baseline)
+    mask = torch.zeros(1, 1, 9, 11)
+    loss = deterministic_loss_breakdown(
+        output,
+        target,
+        mask,
+        baseline=baseline,
+        head_mode="sea_scale_residual",
+    ).total
+    loss.backward()
+    assert model.sea_scale_head is not None
+    assert model.sea_scale_head.weight.grad is not None
+    assert model.sea_scale_head.bias.grad is not None
+    assert model.sea_scale_head.weight.grad.abs().sum() > 0
+    assert model.sea_scale_head.bias.grad.abs().sum() > 0
+
+
 def test_scale_residual_regularizers_are_finite_and_differentiable() -> None:
     prediction = torch.randn(2, 6, 5, 7, requires_grad=True)
     baseline = torch.randn(2, 2, 5, 7)

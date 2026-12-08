@@ -236,6 +236,23 @@ uvdownscaler train \
 默认值为 `0.01` 和 `0.001`。扩散阶段条件中的确定性残差仍是组合后的总修正量。
 真值使用未归一化的 `raw_target`。
 
+也可将 head mode 设为 `sea_scale_residual`。该模式输出 5 个通道：陆地残差 `uv`、
+海洋残差 `uv` 和海洋尺度增量；陆地保持 `x+r`，海洋使用
+`(1+a)*x+r`。只有海洋尺度头零初始化，两个尺度正则也只作用于海洋，且总损失中的
+海洋项仍按原有 `0.5` 系数计入。陆地尺度日志固定为恒等尺度 `1`、标准差 `0`；
+扩散条件仍使用组合后的两通道确定性修正量。
+
+例如：
+
+```bash
+./scripts/submit_deterministic_yhbatch.sh \
+  --set model.deterministic_head_mode=sea_scale_residual \
+  --set deterministic.max_epochs=100
+```
+
+该模式没有陆地格点时，陆地尺度均值和标准差遵守现有空区域有限值约定记为
+`0` 和 `0`；存在陆地格点时则恒为 `1` 和 `0`。
+
 GPU smoke 使用现有提交包装脚本；完整 epoch 仍会扫描训练数据，并不是轻量任务：
 
 ```bash
