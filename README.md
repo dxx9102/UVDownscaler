@@ -472,6 +472,34 @@ uvdownscaler predict \
 `diffusion.member_chunk_size` 只限制同时通过去噪网络的成员数，不改变输出成员数量或
 初始噪声序列；同一 seed 和分块大小下结果可逐值复现，改变分块大小仅允许浮点级差异。
 
+## 确定性结果可视化
+
+可复用已经生成的 `deterministic_test.json` 汇总，并在 GPU 上重新流式推理确定性 checkpoint，
+输出区域/真值风速分箱/月度的模型与 raw baseline 对比、逐格 vector RMSE、扩散目标残差
+`raw_target - deterministic_prediction` 的 `u/v/矢量模长`统计，以及典型、海面大风、明显改善
+和模型退化案例图。案例按固定排序选择且时次去重；无退化案例时 metadata 中该项为 `null`。
+汇总图直接使用 JSON 中记录的全量范围；metadata 同时记录汇总样本数、GPU 推理范围与
+`summary_matches_grid_sample_scope`，来源 JSON 不含明确起止时间时标记为 `unknown`；使用
+`--limit` 时不会把限量网格统计误认为全量结果。metadata 保存来源 JSON 与本次 pooled 指标的
+区域、风速分箱和月度差值，但只有同范围被样本数和时间边界共同证实时才声明同范围可比。
+矢量风场图使用连续风速填色和箭头；三个案例共享风速色标，案例误差图共享色标；经纬度
+坐标按源数据的原始方向绘制。
+
+PNG/PDF 图保存在运行目录的 `figures/`，`grid_statistics.npz` 保存逐格数组和有效样本数，
+`evaluation_summary.json` 保存来源汇总，`metadata.json` 记录 checkpoint、指标 JSON 来源、样本
+范围、误差/残差公式、残差统计和案例选择结果。残差图/统计使用物理单位下未中心化的
+`raw_target - deterministic_prediction`；扩散训练会再减去训练集残差均值。默认包装器只准备并提交作业，不代替用户提交：
+
+```bash
+scripts/submit_deterministic_visualization_yhbatch.sh \
+  --checkpoint outputs/deterministic-YYYYMMDD-HHMMSS/checkpoints/deterministic.ckpt \
+  --metrics-json outputs/deterministic-evaluation-YYYYMMDD-HHMMSS/metrics/deterministic_test.json
+```
+
+输出目录位于 `reports/deterministic-visualization-<timestamp>/`。如需冒烟检查可转发
+`--limit N`；该选项只限制 GPU 样本推理，不会改变来源 JSON 的汇总范围。绘图依赖
+`matplotlib>=3.8,<4.0`，已加入 `pyproject.toml` 和 `environment.yml`。
+
 ## 常用覆盖
 
 YAML 值可用 `--set section.key=value` 覆盖，也支持双卡 DDP：

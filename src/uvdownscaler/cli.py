@@ -23,6 +23,7 @@ from uvdownscaler.errors import UVDownscalerError
 from uvdownscaler.evaluation import evaluate_split, write_metrics
 from uvdownscaler.prediction import predict_split
 from uvdownscaler.training import train_stage
+from uvdownscaler.visualization import visualize_deterministic
 
 _SCIENTIFIC_NOTATION_PATTERN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+")
 
@@ -106,6 +107,15 @@ def build_parser() -> argparse.ArgumentParser:
     analysis_parser.add_argument("--limit", type=int, help="Analyze only the first N target times")
     analysis_parser.add_argument("--output-dir", type=Path, required=True)
 
+    visualize_parser = subparsers.add_parser(
+        "visualize-deterministic", help="Plot deterministic evaluation and representative cases"
+    )
+    _add_common_config(visualize_parser)
+    visualize_parser.add_argument("--checkpoint", required=True)
+    visualize_parser.add_argument("--metrics-json", type=Path, required=True)
+    visualize_parser.add_argument("--output-dir", type=Path, required=True)
+    visualize_parser.add_argument("--limit", type=int, help="Use only the first N test times")
+
     predict_parser = subparsers.add_parser("predict", help="Write CF-style prediction NetCDF")
     _add_common_config(predict_parser)
     predict_parser.add_argument("--stage", choices=("deterministic", "diffusion"), required=True)
@@ -164,6 +174,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "analyze-baseline-residuals":
             result = analyze_baseline_residuals(config, split=args.split, limit=args.limit)
             paths = write_baseline_analysis(result, args.output_dir)
+            print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
+        elif args.command == "visualize-deterministic":
+            paths = visualize_deterministic(
+                config,
+                checkpoint=args.checkpoint,
+                metrics_json=args.metrics_json,
+                output_dir=args.output_dir,
+                limit=args.limit,
+            )
             print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
         elif args.command == "predict":
             output = args.output or (
