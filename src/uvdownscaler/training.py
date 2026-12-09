@@ -23,6 +23,7 @@ from uvdownscaler.data import (
     UVDownscalerDataset,
     load_statistics,
     make_dataloader,
+    statistics_provenance,
 )
 from uvdownscaler.errors import ConfigurationError, DataValidationError
 from uvdownscaler.models.deterministic import (
@@ -33,6 +34,12 @@ from uvdownscaler.models.deterministic import (
     deterministic_loss_breakdown,
 )
 from uvdownscaler.models.diffusion import EDMPrecond, edm_training_loss, sample_noise_sigmas
+from uvdownscaler.residual_statistics import (
+    load_or_compute_residual_statistics,
+    residual_statistics_cache_path,
+    residual_statistics_identity,
+    residual_statistics_match,
+)
 
 
 def normalize_wind(values: Tensor, statistics: TrainingStatistics) -> Tensor:
@@ -480,12 +487,12 @@ def deterministic_physical_prediction(
     return unnormalize_wind(prediction_normalized, statistics), selected_normalized
 
 
-def compute_residual_statistics(
+def _compute_residual_statistics_with_count(
     deterministic: DeterministicUNet,
     dataloader: DataLoader[dict[str, Tensor]],
     statistics: TrainingStatistics,
     device: torch.device,
-) -> ResidualStatistics:
+) -> tuple[ResidualStatistics, int]:
     """Compute truth-minus-prediction centering and EDM scale over train targets."""
 
     deterministic.eval().to(device)
@@ -504,7 +511,21 @@ def compute_residual_statistics(
     sigma_data = float(torch.sqrt(variances.mean()))
     if not math.isfinite(sigma_data) or sigma_data <= torch.finfo(torch.float32).eps:
         raise DataValidationError("Computed deterministic residual sigma_data is invalid.")
-    return ResidualStatistics(float(means[0]), float(means[1]), sigma_data)
+    return ResidualStatistics(float(means[0]), float(means[1]), sigma_data), count
+
+
+def compute_residual_statistics(
+    deterministic: DeterministicUNet,
+    dataloader: DataLoader[dict[str, Tensor]],
+    statistics: TrainingStatistics,
+    device: torch.device,
+) -> ResidualStatistics:
+    """Compute truth-minus-prediction residual statistics over train targets."""
+
+    result, _ = _compute_residual_statistics_with_count(
+        deterministic, dataloader, statistics, device
+    )
+    return result
 
 
 class DiffusionLightningModule(L.LightningModule):
@@ -516,6 +537,7 @@ class DiffusionLightningModule(L.LightningModule):
         statistics: TrainingStatistics,
         deterministic: DeterministicUNet,
         residual_statistics: ResidualStatistics,
+        residual_statistics_identity: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -525,6 +547,7 @@ class DiffusionLightningModule(L.LightningModule):
         for parameter in self.deterministic.parameters():
             parameter.requires_grad_(False)
         self.residual_statistics = residual_statistics
+        self.residual_statistics_identity = residual_statistics_identity
         self.denoiser = EDMPrecond(
             sigma_data=residual_statistics.sigma_data,
             condition_channels=10,
@@ -534,6 +557,23 @@ class DiffusionLightningModule(L.LightningModule):
             time_embedding_dim=config.model.time_embedding_dim,
         )
         self.save_hyperparameters(ignore=["statistics", "deterministic", "residual_statistics"])
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        if self.residual_statistics_identity is None:
+            raise DataValidationError(
+                "Residual statistics identity is required to save diffusion checkpoints."
+            )
+        checkpoint["residual_statistics_identity"] = self.residual_statistics_identity
+        checkpoint["residual_statistics"] = self.residual_statistics.to_dict()
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        if self.residual_statistics_identity is None:
+            raise DataValidationError(
+                "Residual statistics identity is required to resume diffusion training."
+            )
+        residual_statistics_match(
+            self.residual_statistics_identity, self.residual_statistics, checkpoint
+        )
 
     def train(self, mode: bool = True) -> DiffusionLightningModule:
         super().train(mode)
@@ -717,6 +757,75 @@ def residual_computation_device(config: ProjectConfig) -> torch.device:
     return torch.device(f"cuda:{local_rank}")
 
 
+def prepare_residual_statistics(
+    config: ProjectConfig,
+    *,
+    checkpoint_path: str | Path | None = None,
+    force: bool = False,
+) -> tuple[ResidualStatistics, Path, int, bool]:
+    """Load or compute the reusable residual statistics cache for diffusion training."""
+
+    checkpoint = Path(checkpoint_path or config.training.deterministic_checkpoint).expanduser()
+    deterministic, statistics, _ = load_checkpoint_bundle(checkpoint, "deterministic")
+    if not isinstance(deterministic, DeterministicUNet):
+        raise ConfigurationError("Loaded deterministic bundle has an unexpected model type.")
+    catalog = NetCDFCatalog(config)
+    return _prepare_residual_statistics_for_catalog(
+        config, checkpoint, deterministic, statistics, catalog, force=force
+    )
+
+
+def _prepare_residual_statistics_for_catalog(
+    config: ProjectConfig,
+    checkpoint: str | Path,
+    deterministic: DeterministicUNet,
+    statistics: TrainingStatistics,
+    catalog: NetCDFCatalog,
+    *,
+    force: bool,
+    identity: dict[str, Any] | None = None,
+) -> tuple[ResidualStatistics, Path, int, bool]:
+    """Reuse already loaded inputs when preparing statistics during training."""
+
+    train_times = [str(value) for value in catalog.times_for_split("train")]
+    if identity is None:
+        identity = residual_statistics_identity(
+            deterministic_checkpoint=checkpoint,
+            data_root=catalog.root,
+            training_times=train_times,
+            data_provenance=statistics_provenance(catalog),
+        )
+    residual_device = residual_computation_device(config)
+    cache_dir = Path(config.diffusion.residual_statistics_dir).expanduser()
+    cache_path = residual_statistics_cache_path(cache_dir, identity)
+
+    def compute() -> tuple[ResidualStatistics, int]:
+        validate_accelerator(config)
+        print(f"Computing residual statistics from train split; cache={cache_path}", flush=True)
+        dataset = UVDownscalerDataset(catalog, "train", statistics)
+        residual_loader = DataLoader(
+            dataset,
+            batch_size=config.diffusion.train_batch_size,
+            shuffle=False,
+            num_workers=0,
+            generator=torch.Generator().manual_seed(config.training.seed),
+        )
+        return _compute_residual_statistics_with_count(
+            deterministic, residual_loader, statistics, residual_device
+        )
+
+    result, sample_count, reused = load_or_compute_residual_statistics(
+        cache_dir, identity, compute, force=force
+    )
+    action = "Reused" if reused else "Computed"
+    print(
+        f"{action} residual statistics: u_mean={result.u_mean:.8g}, "
+        f"v_mean={result.v_mean:.8g}, sigma_data={result.sigma_data:.8g}, "
+        f"cell_count={sample_count}, train_time_count={len(train_times)}, cache={cache_path}"
+    )
+    return result, cache_path, sample_count, reused
+
+
 def train_stage(config: ProjectConfig, stage: Literal["deterministic", "diffusion"]) -> Path:
     """Run one training stage and write its canonical portable bundle."""
 
@@ -752,20 +861,25 @@ def train_stage(config: ProjectConfig, stage: Literal["deterministic", "diffusio
     if not isinstance(deterministic, DeterministicUNet):
         raise ConfigurationError("Loaded deterministic bundle has an unexpected model type.")
     datamodule = UVDataModule(config, statistics, batch_size=config.diffusion.train_batch_size)
+    identity = residual_statistics_identity(
+        deterministic_checkpoint=config.training.deterministic_checkpoint,
+        data_root=catalog.root,
+        training_times=[str(value) for value in catalog.times_for_split("train")],
+        data_provenance=statistics_provenance(catalog),
+    )
+    residual_statistics, _, _, _ = _prepare_residual_statistics_for_catalog(
+        config,
+        config.training.deterministic_checkpoint,
+        deterministic,
+        statistics,
+        catalog,
+        force=False,
+        identity=identity,
+    )
+    datamodule.catalog = catalog
     datamodule.setup("fit")
-    assert datamodule.train_dataset is not None
-    residual_device = residual_computation_device(config)
-    residual_loader = DataLoader(
-        datamodule.train_dataset,
-        batch_size=config.diffusion.train_batch_size,
-        shuffle=False,
-        num_workers=0,
-    )
-    residual_statistics = compute_residual_statistics(
-        deterministic, residual_loader, statistics, residual_device
-    )
     diffusion_module = DiffusionLightningModule(
-        config, statistics, deterministic, residual_statistics
+        config, statistics, deterministic, residual_statistics, identity
     )
     trainer = _make_trainer(config, stage)
     trainer.fit(

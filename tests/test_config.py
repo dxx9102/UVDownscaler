@@ -112,6 +112,9 @@ def test_diffusion_batch_defaults_and_validation(project_config: ProjectConfig) 
     assert project_config.diffusion.train_batch_size == 1
     assert project_config.diffusion.inference_batch_size == 1
     assert project_config.diffusion.member_chunk_size == 1
+    assert (
+        project_config.diffusion.residual_statistics_dir == "outputs/statistics/diffusion/residual"
+    )
 
     project_config.diffusion.inference_batch_size = 0
     with pytest.raises(ConfigurationError, match="inference_batch_size"):

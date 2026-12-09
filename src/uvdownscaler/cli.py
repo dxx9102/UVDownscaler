@@ -22,7 +22,7 @@ from uvdownscaler.data import (
 from uvdownscaler.errors import UVDownscalerError
 from uvdownscaler.evaluation import evaluate_split, write_metrics
 from uvdownscaler.prediction import predict_split
-from uvdownscaler.training import train_stage
+from uvdownscaler.training import prepare_residual_statistics, train_stage
 from uvdownscaler.visualization import visualize_deterministic
 
 _SCIENTIFIC_NOTATION_PATTERN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+")
@@ -84,6 +84,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_config(statistics_parser)
     statistics_parser.add_argument("--force", action="store_true", help="Recompute existing cache")
+
+    residual_statistics_parser = subparsers.add_parser(
+        "prepare-residual-statistics",
+        help="Compute and cache residual statistics for a deterministic checkpoint",
+    )
+    _add_common_config(residual_statistics_parser)
+    residual_statistics_parser.add_argument(
+        "--checkpoint", type=Path, required=True, help="Deterministic checkpoint bundle"
+    )
+    residual_statistics_parser.add_argument(
+        "--force", action="store_true", help="Recompute existing residual statistics cache"
+    )
 
     train_parser = subparsers.add_parser("train", help="Train deterministic or diffusion stage")
     _add_common_config(train_parser)
@@ -154,6 +166,12 @@ def main(argv: list[str] | None = None) -> int:
             statistics = compute_training_statistics(catalog)
             destination = save_statistics(catalog, statistics)
             print(f"statistics: {destination}")
+        elif args.command == "prepare-residual-statistics":
+            prepare_residual_statistics(
+                config,
+                checkpoint_path=args.checkpoint,
+                force=args.force,
+            )
         elif args.command == "train":
             config.training.resume = args.resume
             checkpoint = train_stage(config, args.stage)

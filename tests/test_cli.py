@@ -69,3 +69,48 @@ def test_prepare_statistics_cli_reuses_cache(
     assert calls == 1
     assert main([*arguments, "--force"]) == 0
     assert calls == 2
+
+
+def test_prepare_residual_statistics_cli_passes_arguments(
+    tmp_path: Path, synthetic_root: Path, monkeypatch, capsys
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n"
+        "training:\n  accelerator: cpu\n  precision: 32-true\n",
+        encoding="utf-8",
+    )
+    checkpoint = tmp_path / "deterministic.ckpt"
+    cache_dir = tmp_path / "residual-cache"
+    calls = []
+
+    def prepare(config, *, checkpoint_path, force):
+        calls.append((config, checkpoint_path, force))
+        print("residual statistics: prepared")
+        return None
+
+    monkeypatch.setattr("uvdownscaler.cli.prepare_residual_statistics", prepare)
+    code = main(
+        [
+            "prepare-residual-statistics",
+            "--config",
+            str(config_path),
+            "--data-root",
+            str(synthetic_root),
+            "--set",
+            f"diffusion.residual_statistics_dir={cache_dir}",
+            "--checkpoint",
+            str(checkpoint),
+            "--force",
+        ]
+    )
+
+    assert code == 0
+    assert len(calls) == 1
+    config, checkpoint_path, force = calls[0]
+    assert config.data.root == str(synthetic_root)
+    assert config.diffusion.residual_statistics_dir == str(cache_dir)
+    assert checkpoint_path == checkpoint
+    assert force is True
+    assert "residual statistics: prepared" in capsys.readouterr().out

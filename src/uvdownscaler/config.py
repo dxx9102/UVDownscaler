@@ -124,6 +124,7 @@ class DiffusionConfig(TrainingStageConfig):
     sampler_steps: int = 18
     ensemble_members: int = 16
     seed: int = 20261130
+    residual_statistics_dir: str = "outputs/statistics/diffusion/residual"
 
 
 @dataclass(slots=True)
@@ -373,6 +374,11 @@ def validate_config(config: ProjectConfig) -> None:
         raise ConfigurationError("diffusion.inference_batch_size must be positive.")
     if config.diffusion.member_chunk_size < 1:
         raise ConfigurationError("diffusion.member_chunk_size must be positive.")
+    if (
+        not isinstance(config.diffusion.residual_statistics_dir, str)
+        or not config.diffusion.residual_statistics_dir.strip()
+    ):
+        raise ConfigurationError("diffusion.residual_statistics_dir must be a non-empty path.")
     if (
         not math.isfinite(config.evaluation.wind_direction_min_speed)
         or config.evaluation.wind_direction_min_speed <= 0

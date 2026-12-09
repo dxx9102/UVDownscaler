@@ -138,6 +138,21 @@ scripts/submit_deterministic_yhbatch.sh \
 提交状态。不要传入 `training.log_dir`、`training.checkpoint_dir` 或
 `training.deterministic_checkpoint` 的 `--set` 覆盖项。
 
+扩散训练同样由提交包装器创建独立时间戳目录。必须用 `--checkpoint` 指定已训练的确定性
+checkpoint；日志、Lightning 中间 checkpoint、扩散最终 checkpoint 都保存在本次运行目录：
+
+```bash
+scripts/submit_diffusion_yhbatch.sh \
+  --checkpoint outputs/deterministic-20261202-120000/checkpoints/deterministic.ckpt \
+  --set diffusion.max_epochs=50
+```
+
+包装器会检查确定性 checkpoint 存在，并将其传给 `training.deterministic_checkpoint`。可用
+`--config`、`--resume` 和其他 `--set` 调整训练；从仓库外调用时，`--config` 与 `--resume`
+的相对路径按调用时的当前目录解释。`training.log_dir`、`training.checkpoint_dir`、
+`training.deterministic_checkpoint` 和 `training.diffusion_checkpoint` 均由包装器管理，不能
+通过 `--set` 覆盖。包装器只提交作业，不会在登录节点训练。
+
 项目固定使用 Python 3.11、PyTorch 2.3.1 CUDA 12.1 和 Lightning 2.3 系列。不要在
 `base`、系统 Python 或 `venv` 中运行本项目。
 
@@ -273,7 +288,7 @@ GPU smoke 使用现有提交包装脚本；完整 epoch 仍会扫描训练数据
   --set deterministic.max_epochs=100
 ```
 
-新 deterministic 模型训练完成后，必须重新计算残差统计并训练新的 diffusion；不能把旧
+新 deterministic 模型训练完成后，必须为它准备残差统计并训练新的 diffusion；不能把旧
 diffusion checkpoint 与新的 deterministic 模型组合使用。无 GPU smoke 资源时，可运行
 `python -m pytest tests/test_models.py -k scale_residual` 做 CPU 合成张量检查，但它不替代
 GPU 训练验证。
@@ -351,9 +366,35 @@ uvdownscaler train \
 
 ## 阶段二：扩散训练
 
-扩散训练读取 `training.deterministic_checkpoint`，冻结阶段一模型。它遍历训练目标并在
-GPU 上计算 `truth - deterministic_prediction` 的均值与 EDM `sigma_data`，然后训练
-预条件去噪网络。条件为三时刻风场、静态场及确定性组合残差，共 10 个空间通道；目标
+扩散训练读取 `training.deterministic_checkpoint`，冻结阶段一模型。残差统计由
+`uvdownscaler prepare-residual-statistics` 计算并缓存；训练时优先复用与当前确定性
+checkpoint 和训练数据身份匹配的缓存，缓存不存在时自动计算，不会每次启动都重新遍历训练集。
+统计包括 `truth - deterministic_prediction` 的均值与 EDM `sigma_data`。缓存目录由
+`diffusion.residual_statistics_dir` 控制，默认是 `outputs/statistics/diffusion/residual`。
+
+可在计算节点训练前单独准备残差统计。下面的 CLI 可在项目 Conda 环境中运行；`--config`、
+`--data-root` 和 `--set` 可覆盖配置。需要通过集群提交计算时，用户可手动提交包装脚本：
+
+```bash
+uvdownscaler prepare-residual-statistics \
+  --config configs/default.yaml \
+  --data-root "$UVDOWNSCALER_DATA_ROOT" \
+  --checkpoint outputs/deterministic-20261202-120000/checkpoints/deterministic.ckpt
+
+scripts/submit_residual_statistics_yhbatch.sh \
+  --checkpoint outputs/deterministic-20261202-120000/checkpoints/deterministic.ckpt \
+  --force
+```
+
+缓存写入 `diffusion.residual_statistics_dir`，默认目录为
+`outputs/statistics/diffusion/residual`，文件名为
+`residual_statistics-<canonical-identity-sha256>.json`。身份包含确定性 checkpoint SHA256、
+训练时刻全集、数据根目录、训练文件元数据及算法版本，不同身份的缓存可以并存。缓存损坏时会
+报错；需要重算当前身份时，在上一节的准备命令中保留 `--checkpoint` 并追加 `--force`。扩散训练
+缺少缓存时会自动计算，断点恢复会校验缓存身份及统计值，避免静默使用不匹配的统计。
+
+残差统计准备阶段冻结确定性模型，遍历训练目标计算 `truth - deterministic_prediction`；之后
+训练预条件去噪网络。条件为三时刻风场、静态场及确定性组合残差，共 10 个空间通道；目标
 时间的 4 维周期特征作为独立输入进入 FiLM，不追加到空间条件张量。
 
 扩散阶段使用独立的 `diffusion.train_batch_size`，默认值为 `1`，避免与确定性阶段的
