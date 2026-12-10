@@ -555,6 +555,7 @@ class DiffusionLightningModule(L.LightningModule):
             depth=config.model.depth,
             dropout=config.model.dropout,
             time_embedding_dim=config.model.time_embedding_dim,
+            head_mode=config.diffusion.head_mode,
         )
         self.save_hyperparameters(ignore=["statistics", "deterministic", "residual_statistics"])
 
@@ -565,8 +566,24 @@ class DiffusionLightningModule(L.LightningModule):
             )
         checkpoint["residual_statistics_identity"] = self.residual_statistics_identity
         checkpoint["residual_statistics"] = self.residual_statistics.to_dict()
+        checkpoint["diffusion_head_mode"] = self.denoiser.head_mode
 
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        checkpoint_head_mode = checkpoint.get("diffusion_head_mode", "shared")
+        if not isinstance(checkpoint_head_mode, str) or checkpoint_head_mode not in (
+            "shared",
+            "land_sea",
+        ):
+            raise ConfigurationError(
+                "Diffusion Lightning checkpoint has invalid diffusion_head_mode; "
+                "expected 'shared' or 'land_sea'."
+            )
+        if checkpoint_head_mode != self.denoiser.head_mode:
+            raise ConfigurationError(
+                "Diffusion Lightning checkpoint diffusion_head_mode "
+                f"{checkpoint_head_mode!r} does not match configured mode "
+                f"{self.denoiser.head_mode!r}."
+            )
         if self.residual_statistics_identity is None:
             raise DataValidationError(
                 "Residual statistics identity is required to resume diffusion training."

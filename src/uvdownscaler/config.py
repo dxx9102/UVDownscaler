@@ -125,6 +125,12 @@ class DiffusionConfig(TrainingStageConfig):
     ensemble_members: int = 16
     seed: int = 20261130
     residual_statistics_dir: str = "outputs/statistics/diffusion/residual"
+    head_mode: str = "shared"
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "head_mode":
+            return "shared"
+        raise AttributeError(f"{type(self).__name__} object has no attribute {name!r}")
 
 
 @dataclass(slots=True)
@@ -370,6 +376,11 @@ def validate_config(config: ProjectConfig) -> None:
         )
     if config.diffusion.train_batch_size < 1:
         raise ConfigurationError("diffusion.train_batch_size must be positive.")
+    if not isinstance(config.diffusion.head_mode, str) or config.diffusion.head_mode not in (
+        "shared",
+        "land_sea",
+    ):
+        raise ConfigurationError("diffusion.head_mode must be 'shared' or 'land_sea'.")
     if config.diffusion.inference_batch_size < 1:
         raise ConfigurationError("diffusion.inference_batch_size must be positive.")
     if config.diffusion.member_chunk_size < 1:

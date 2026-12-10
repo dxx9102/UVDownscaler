@@ -7,6 +7,10 @@ from torch import Tensor, nn
 
 from uvdownscaler.models.deterministic import SharedUNetBackbone
 
+DIFFUSION_HEAD_MODES = ("shared", "land_sea")
+# Production condition order is six wind channels followed by terrain, then mask.
+LAND_SEA_MASK_CHANNEL = 7
+
 
 def edm_schedule(
     sigma_min: float,
@@ -42,19 +46,25 @@ class EDMPrecond(nn.Module):
         depth: int = 4,
         dropout: float = 0.0,
         time_embedding_dim: int = 8,
+        head_mode: str = "shared",
     ) -> None:
         super().__init__()
         if sigma_data <= 0:
             raise ValueError("sigma_data must be positive.")
+        if head_mode not in DIFFUSION_HEAD_MODES:
+            raise ValueError("head_mode must be 'shared' or 'land_sea'.")
+        if head_mode == "land_sea" and condition_channels != 10:
+            raise ValueError("land_sea head_mode requires the production 10-channel condition.")
         self.sigma_data = float(sigma_data)
         self.condition_channels = condition_channels
         self.base_channels = base_channels
         self.depth = depth
         self.dropout = dropout
         self.time_embedding_dim = time_embedding_dim
+        self.head_mode = head_mode
         self.net = SharedUNetBackbone(
             2 + condition_channels + 1,
-            2,
+            2 if head_mode == "shared" else 4,
             base_channels=base_channels,
             depth=depth,
             dropout=dropout,
@@ -80,6 +90,14 @@ class EDMPrecond(nn.Module):
         sigma_map = c_noise.expand(-1, 1, *noisy.shape[-2:])
         network_input = torch.cat((c_in * noisy, condition, sigma_map), dim=1)
         network_output = self.net(network_input, time_features)
+        if self.head_mode == "land_sea":
+            mask = condition[:, LAND_SEA_MASK_CHANNEL : LAND_SEA_MASK_CHANNEL + 1]
+            is_land = mask > 0.5
+            network_output = torch.where(
+                is_land,
+                network_output[:, 0:2],
+                network_output[:, 2:4],
+            )
         return c_skip * noisy + c_out * network_output
 
 

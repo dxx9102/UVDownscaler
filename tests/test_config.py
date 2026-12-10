@@ -109,6 +109,7 @@ def test_missing_environment_variable_is_readable(tmp_path: Path) -> None:
 
 
 def test_diffusion_batch_defaults_and_validation(project_config: ProjectConfig) -> None:
+    assert project_config.diffusion.head_mode == "shared"
     assert project_config.diffusion.train_batch_size == 1
     assert project_config.diffusion.inference_batch_size == 1
     assert project_config.diffusion.member_chunk_size == 1
@@ -119,6 +120,20 @@ def test_diffusion_batch_defaults_and_validation(project_config: ProjectConfig) 
     project_config.diffusion.inference_batch_size = 0
     with pytest.raises(ConfigurationError, match="inference_batch_size"):
         validate_config(project_config)
+
+
+def test_diffusion_head_mode_validation(project_config: ProjectConfig) -> None:
+    project_config.diffusion.head_mode = "land_sea"
+    validate_config(project_config)
+    project_config.diffusion.head_mode = "unknown"
+    with pytest.raises(ConfigurationError, match=r"diffusion\.head_mode"):
+        validate_config(project_config)
+
+
+def test_legacy_diffusion_config_defaults_new_head_mode() -> None:
+    diffusion = ProjectConfig().diffusion
+    delattr(diffusion, "head_mode")
+    assert diffusion.head_mode == "shared"
 
 
 def test_time_embedding_dimension_default_and_validation(project_config: ProjectConfig) -> None:

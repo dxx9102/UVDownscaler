@@ -16,7 +16,7 @@ from uvdownscaler.data import (
     TrainingStatistics,
     WindStatistics,
 )
-from uvdownscaler.errors import DataValidationError
+from uvdownscaler.errors import ConfigurationError, DataValidationError
 from uvdownscaler.residual_statistics import (
     load_or_compute_residual_statistics,
     residual_statistics_cache_path,
@@ -295,7 +295,30 @@ def test_diffusion_lightning_checkpoint_persists_identity_and_exact_values(
     module.on_save_checkpoint(checkpoint)
     assert checkpoint["residual_statistics_identity"] == identity
     assert checkpoint["residual_statistics"] == residual_statistics.to_dict()
+    assert checkpoint["diffusion_head_mode"] == "shared"
     module.on_load_checkpoint(checkpoint)
+
+    project_config.diffusion.head_mode = "land_sea"
+    land_sea_module = DiffusionLightningModule(
+        project_config,
+        training_statistics,
+        DeterministicUNet(base_channels=4, depth=2),
+        residual_statistics,
+        identity,
+    )
+    land_sea_checkpoint: dict[str, object] = {}
+    land_sea_module.on_save_checkpoint(land_sea_checkpoint)
+    assert land_sea_checkpoint["diffusion_head_mode"] == "land_sea"
+    land_sea_module.on_load_checkpoint(land_sea_checkpoint)
+    with pytest.raises(ConfigurationError, match="does not match configured mode"):
+        land_sea_module.on_load_checkpoint(checkpoint)
+    legacy_checkpoint = dict(checkpoint)
+    legacy_checkpoint.pop("diffusion_head_mode")
+    with pytest.raises(ConfigurationError, match="does not match configured mode"):
+        land_sea_module.on_load_checkpoint(legacy_checkpoint)
+    checkpoint["diffusion_head_mode"] = []
+    with pytest.raises(ConfigurationError, match="invalid diffusion_head_mode"):
+        land_sea_module.on_load_checkpoint(checkpoint)
 
     with pytest.raises(DataValidationError, match="missing"):
         module.on_load_checkpoint({})

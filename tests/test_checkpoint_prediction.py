@@ -316,6 +316,67 @@ def test_diffusion_batch_seed_sequence_is_stable() -> None:
     assert not torch.equal(initial_noise(first[0]), initial_noise(first[1]))
 
 
+def test_diffusion_bundle_head_mode_roundtrip_and_legacy_default(
+    project_config: ProjectConfig, tmp_path: Path
+) -> None:
+    catalog = NetCDFCatalog(project_config)
+    statistics = compute_training_statistics(catalog)
+    deterministic = DeterministicUNet(base_channels=4, depth=1)
+    residual_statistics = ResidualStatistics(0.0, 0.0, 1.0)
+    diffusion_settings = {
+        "sampler_steps": 2,
+        "ensemble_members": 1,
+        "member_chunk_size": 1,
+        "seed": 1,
+        "sigma_min": 0.01,
+        "sigma_max": 1.0,
+        "rho": 7.0,
+    }
+
+    for head_mode in ("shared", "land_sea"):
+        model = EDMPrecond(
+            sigma_data=1.0,
+            base_channels=4,
+            depth=1,
+            head_mode=head_mode,
+        )
+        checkpoint = save_checkpoint_bundle(
+            tmp_path / f"{head_mode}.ckpt",
+            stage="diffusion",
+            model=model,
+            config=project_config,
+            statistics=statistics,
+            latitude=catalog.high_lat,
+            longitude=catalog.high_lon,
+            residual_statistics=residual_statistics,
+            deterministic_model=deterministic,
+        )
+        loaded, _, payload = load_checkpoint_bundle(checkpoint, "diffusion")
+        assert isinstance(loaded, EDMPrecond)
+        assert loaded.head_mode == head_mode
+        assert payload["schema_version"] == BUNDLE_SCHEMA_VERSION == 3
+        assert payload["diffusion_head_mode"] == head_mode
+        inference = WindInference(
+            "diffusion", str(checkpoint), torch.device("cpu"), diffusion_settings, project_config
+        )
+        assert isinstance(inference.model, EDMPrecond)
+        assert inference.model.head_mode == head_mode
+
+    legacy_payload = load_checkpoint_payload(tmp_path / "shared.ckpt")
+    del legacy_payload["diffusion_head_mode"]
+    legacy_path = tmp_path / "legacy-shared.ckpt"
+    torch.save(legacy_payload, legacy_path)
+    legacy_model, _, _ = load_checkpoint_bundle(legacy_path, "diffusion")
+    assert isinstance(legacy_model, EDMPrecond)
+    assert legacy_model.head_mode == "shared"
+    invalid_payload = dict(legacy_payload)
+    invalid_payload["diffusion_head_mode"] = []
+    invalid_path = tmp_path / "invalid-mode.ckpt"
+    torch.save(invalid_payload, invalid_path)
+    with pytest.raises(CheckpointCompatibilityError, match="invalid diffusion_head_mode"):
+        load_checkpoint_bundle(invalid_path, "diffusion")
+
+
 def test_diffusion_prediction_member_fields(
     project_config: ProjectConfig, tmp_path: Path, monkeypatch
 ) -> None:

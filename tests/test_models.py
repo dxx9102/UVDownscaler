@@ -641,6 +641,71 @@ def test_edm_schedule_precondition_and_heun_reproducibility() -> None:
     assert not torch.allclose(first, other_times)
 
 
+def test_diffusion_land_sea_heads_gate_and_receive_region_gradients() -> None:
+    model = EDMPrecond(sigma_data=1.5, base_channels=4, depth=1, head_mode="land_sea")
+    condition = torch.zeros(1, 10, 5, 7)
+    condition[:, 7, :, :3] = 0.5
+    condition[:, 7, :, 3:] = 0.5001
+    noisy = torch.ones(1, 2, 5, 7)
+    times = torch.zeros(1, 4)
+    output_layer = model.net.output
+    assert output_layer.bias is not None
+    with torch.no_grad():
+        output_layer.weight.zero_()
+        output_layer.bias.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]))
+    output = model(noisy, torch.ones(1), condition, times)
+    assert output.shape == noisy.shape
+    c_skip = 1.5**2 / (1.0 + 1.5**2)
+    c_out = 1.5 / (1.0 + 1.5**2) ** 0.5
+    sea_expected = (torch.tensor([3.0, 4.0]) * c_out).view(1, 2, 1, 1).expand(1, 2, 5, 3)
+    sea_expected = sea_expected + c_skip * noisy[..., :, :3]
+    land_expected = (torch.tensor([1.0, 2.0]) * c_out).view(1, 2, 1, 1).expand(1, 2, 5, 4)
+    land_expected = land_expected + c_skip * noisy[..., :, 3:]
+    torch.testing.assert_close(output[..., :, :3], sea_expected)
+    torch.testing.assert_close(output[..., :, 3:], land_expected)
+    output[..., :, :3].sum().backward(retain_graph=True)
+    sea_grad = output_layer.bias.grad
+    assert sea_grad is not None
+    assert torch.count_nonzero(sea_grad[:2]) == 0
+    assert torch.count_nonzero(sea_grad[2:]) > 0
+    output_layer.zero_grad(set_to_none=True)
+    output[..., :, 3:].sum().backward()
+    land_grad = output_layer.bias.grad
+    assert land_grad is not None
+    assert torch.count_nonzero(land_grad[:2]) > 0
+    assert torch.count_nonzero(land_grad[2:]) == 0
+
+
+def test_diffusion_land_sea_heun_member_chunk_stability() -> None:
+    model = EDMPrecond(sigma_data=1.0, base_channels=4, depth=1, head_mode="land_sea")
+    condition = torch.randn(2, 10, 5, 7)
+    time_features = torch.randn(2, 4)
+    first = sample_heun(
+        model,
+        condition,
+        members=3,
+        steps=3,
+        sigma_min=0.01,
+        sigma_max=2.0,
+        rho=7.0,
+        seed=123,
+        time_features=time_features,
+    )
+    chunked = sample_heun(
+        model,
+        condition,
+        members=3,
+        steps=3,
+        sigma_min=0.01,
+        sigma_max=2.0,
+        rho=7.0,
+        seed=123,
+        time_features=time_features,
+        member_chunk_size=2,
+    )
+    torch.testing.assert_close(first, chunked)
+
+
 def test_real_dataset_deterministic_and_diffusion_training_steps(
     project_config: ProjectConfig, monkeypatch
 ) -> None:

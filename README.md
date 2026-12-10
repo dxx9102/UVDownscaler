@@ -397,6 +397,12 @@ scripts/submit_residual_statistics_yhbatch.sh \
 训练预条件去噪网络。条件为三时刻风场、静态场及确定性组合残差，共 10 个空间通道；目标
 时间的 4 维周期特征作为独立输入进入 FiLM，不追加到空间条件张量。
 
+扩散去噪器默认使用 `diffusion.head_mode=shared`，海陆共用一对残差通道。设置为
+`land_sea` 时，末层分别输出陆地和海洋的 `(Δu, Δv)`，根据海陆掩码逐格选择，再执行
+EDM 的跳连和输出缩放。两种模式使用同一套残差统计和采样设置。推理从扩散 bundle
+读取模式，旧 bundle 按 `shared` 加载。使用 `--resume` 时，训练配置须与 Lightning
+checkpoint 的模式一致。
+
 扩散阶段使用独立的 `diffusion.train_batch_size`，默认值为 `1`，避免与确定性阶段的
 `data.batch_size` 耦合。默认值已在单张 V100 16GB、281x321 真实数据和默认网络规模下
 完成前向、反向验证。
@@ -502,6 +508,45 @@ m/s；exact 边界值进入右侧档位，末档的 `upper_mps` 为 JSON `null`�
 预测和评估会为每个 DataLoader batch 使用 `diffusion.seed + batch_index` 派生种子。
 相同配置和数据顺序下，完整 seed 序列及输出可复现，同时避免不同目标时刻重复使用同一张
 初始 Gaussian 噪声图。
+
+### 扩散海陆双头对照实验
+
+在仓库根目录运行下面的命令，用本轮的 D1 checkpoint 训练海陆双头。冒烟训练可把
+`diffusion.max_epochs` 设为 `1`，验证导出后再按下面的配置重新训练。
+
+```bash
+scripts/submit_diffusion_yhbatch.sh \
+  --checkpoint outputs/deterministic-20261203-144959/checkpoints/deterministic.ckpt \
+  --set diffusion.head_mode=land_sea \
+  --set diffusion.train_batch_size=32 \
+  --set diffusion.learning_rate=0.0001 \
+  --set diffusion.max_epochs=100 \
+  --set diffusion.early_stopping_patience=12 \
+  --set training.seed=20261130
+```
+
+把 `双头运行目录` 替换为提交脚本返回的目录。可先给双头评估加 `--limit 2` 检查
+bundle 和采样，然后按以下命令对两组运行完整的 2023 验证集评估。
+
+```bash
+for checkpoint in \
+  outputs/diffusion-20261209-112417/checkpoints/diffusion.ckpt \
+  '双头运行目录/checkpoints/diffusion.ckpt'
+do
+  scripts/submit_diffusion_evaluation_yhbatch.sh \
+    --checkpoint "$checkpoint" --split val \
+    --set diffusion.ensemble_members=16 --set diffusion.sampler_steps=18 \
+    --set diffusion.seed=20261130 --set diffusion.inference_batch_size=1 \
+    --set diffusion.member_chunk_size=1
+done
+```
+
+从两份 `metrics/diffusion_val.json` 比较 `speed_bins.speed_ge_12.metrics.sea.wind_speed_rmse`。
+试验门槛是相对共享头下降至少 1%，且全域和陆地的 `vector_rmse`、海上和全域的
+`fair_crps` 各自升幅至多 0.5%。同时检查海上 8–12 和 ≥12 m/s 的风矢量 RMSE、
+逐月结果与 `spread_skill`。首组通过后，用 `training.seed=20261131` 从头各训一个
+`shared` 和 `land_sea`，沿用同一评估配置和门槛。两组验证均通过后，再用
+`--split test` 在 2024 测试集复核。
 
 ## 集合推理
 

@@ -39,6 +39,7 @@ deterministic:
   sea_high_wind_full_weight_mps: 12.0
 
 diffusion:
+  head_mode: shared
   residual_statistics_dir: outputs/statistics/diffusion/residual
   train_batch_size: 1
   inference_batch_size: 1

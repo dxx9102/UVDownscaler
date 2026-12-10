@@ -79,6 +79,8 @@ def save_checkpoint_bundle(
             deterministic_model.state_dict() if deterministic_model is not None else None
         ),
     }
+    if stage == "diffusion" and isinstance(model, EDMPrecond):
+        payload["diffusion_head_mode"] = model.head_mode
     if stage == "diffusion" and isinstance(deterministic_model, DeterministicUNet):
         payload["deterministic_model_config"] = {
             "base_channels": deterministic_model.base_channels,
@@ -188,6 +190,11 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
     if expected_stage == "deterministic":
         model: torch.nn.Module = DeterministicUNet(**model_config_values)
     else:
+        head_mode = payload.get("diffusion_head_mode", "shared")
+        if not isinstance(head_mode, str) or head_mode not in ("shared", "land_sea"):
+            raise CheckpointCompatibilityError(
+                "Diffusion checkpoint has invalid diffusion_head_mode; expected 'shared' or 'land_sea'."
+            )
         residual = payload.get("residual_statistics")
         if not residual or float(residual.get("sigma_data", 0.0)) <= 0:
             raise CheckpointCompatibilityError(
@@ -200,6 +207,7 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
             depth=model_config.depth,
             dropout=model_config.dropout,
             time_embedding_dim=model_config.time_embedding_dim,
+            head_mode=head_mode,
         )
     try:
         model.load_state_dict(payload["model_state_dict"], strict=True)
