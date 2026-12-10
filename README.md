@@ -436,6 +436,19 @@ yhbatch -p a800x_595 -G 1 -o outputs/deterministic-evaluation-<timestamp>/logs/y
   scripts/evaluate_deterministic_yhbatch.sh --checkpoint <checkpoint> --output <metrics.json>
 ```
 
+扩散模型验证使用同样的时间戳包装器，可选择 `val` 或 `test`，并将 JSON、yhbatch 日志和
+`timing.txt` 保存在同一个运行目录。`--limit` 必须为正整数；`diffusion.member_chunk_size`
+等合法配置可通过 `--set` 覆盖。扩散 checkpoint 是自包含 bundle，不需要额外的确定性 checkpoint：
+
+```bash
+scripts/submit_diffusion_evaluation_yhbatch.sh \
+  --checkpoint outputs/diffusion-20261202-120000/checkpoints/diffusion.ckpt \
+  --split val --limit 2 --set diffusion.member_chunk_size=4
+```
+
+完整评估省略 `--limit`。作业脚本用 `/usr/bin/time` 写入
+`metrics/timing.txt`（elapsed、user、system 秒数及最大 RSS），包装器只准备并提交 GPU 作业。
+
 ```bash
 uvdownscaler evaluate \
   --config configs/default.yaml --data-root "$UVDOWNSCALER_DATA_ROOT" \
