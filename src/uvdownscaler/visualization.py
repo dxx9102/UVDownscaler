@@ -1,9 +1,11 @@
-"""Deterministic evaluation figures and representative test-case diagnostics."""
+"""Deterministic and diffusion evaluation figures and fixed-case diagnostics."""
 
 from __future__ import annotations
 
 import json
 import math
+import re
+import shutil
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,13 +15,37 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from uvdownscaler.checkpoint import load_checkpoint_payload
 from uvdownscaler.config import ProjectConfig
 from uvdownscaler.data import NetCDFCatalog, UVDownscalerDataset, close_worker_files
-from uvdownscaler.inference import WindInference, inference_loader_batch_size, resolve_device
+from uvdownscaler.inference import (
+    WindInference,
+    diffusion_batch_seed,
+    inference_loader_batch_size,
+    resolve_device,
+)
 
 _REGIONS = ("all", "land", "sea")
 _SPEED_BINS = ((0.0, 3.0), (3.0, 5.0), (5.0, 8.0), (8.0, 12.0), (12.0, math.inf))
 _CASE_ORDER = ("typical", "sea_high_wind", "best_improvement", "model_degradation")
+_DIFFUSION_SETTING_KEYS = (
+    "sampler_steps",
+    "ensemble_members",
+    "member_chunk_size",
+    "seed",
+    "sigma_min",
+    "sigma_max",
+    "rho",
+)
+_CASE_LABEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_BASELINE_METRIC_TOLERANCE = {"rel_tol": 1.0e-6, "abs_tol": 1.0e-9}
+_ERROR_COMPONENT_METRICS = (
+    ("mae", "Mean absolute error (m/s)"),
+    ("u_bias", "U bias (m/s)"),
+    ("v_bias", "V bias (m/s)"),
+    ("wind_direction_mae_deg", "Wind-direction MAE (degrees)"),
+    ("wind_direction_rmse_deg", "Wind-direction RMSE (degrees)"),
+)
 
 
 def select_representative_cases(records: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
@@ -964,5 +990,1044 @@ def visualize_deterministic(
         "metadata": metadata_path,
         "evaluation_summary": summary_path,
         "grid_statistics": grid_path,
+        "figures": figures_dir,
+    }
+
+
+def _read_json_mapping(path: Path, label: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise ValueError(f"{label} does not exist: {path}")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read {label} as JSON at {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must contain a JSON object: {path}")
+    return value
+
+
+def _normalize_case_timestamp(value: Any, *, label: str) -> str:
+    if not isinstance(value, str) or "T" not in value:
+        raise ValueError(f"Case {label!r} timestamp must be an ISO timestamp with 'T'.")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        timestamp = np.datetime64(value, "s")
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Case {label!r} has an invalid ISO timestamp: {value!r}.") from exc
+    if parsed.tzinfo is not None:
+        raise ValueError(f"Case {label!r} timestamp must be timezone-naive: {value!r}.")
+    if np.isnat(timestamp):
+        raise ValueError(f"Case {label!r} timestamp is invalid: {value!r}.")
+    return str(timestamp)
+
+
+def load_fixed_cases(case_report: str | Path) -> tuple[Path, dict[str, Any], list[dict[str, Any]]]:
+    """Load and validate the non-null cases recorded by a deterministic report."""
+
+    report_dir = Path(case_report).expanduser().resolve()
+    metadata_path = report_dir / "metadata.json"
+    metadata = _read_json_mapping(metadata_path, "case report metadata")
+    if metadata.get("inference_split") != "test":
+        raise ValueError("Case report metadata must have inference_split='test'.")
+    case_selection = metadata.get("case_selection")
+    if not isinstance(case_selection, dict):
+        raise ValueError("Case report metadata is missing case_selection.")
+    selected = case_selection.get("selected")
+    if not isinstance(selected, dict):
+        raise ValueError("Case report metadata is missing case_selection.selected.")
+
+    cases: list[dict[str, Any]] = []
+    used_indices: set[int] = set()
+    used_timestamps: set[str] = set()
+    for label, value in selected.items():
+        if value is None:
+            continue
+        if not isinstance(label, str) or not _CASE_LABEL_PATTERN.fullmatch(label):
+            raise ValueError(
+                f"Case label must use only letters, digits, '.', '_' or '-': {label!r}."
+            )
+        if not isinstance(value, dict):
+            raise ValueError(f"Case {label!r} must be a JSON object or null.")
+        index = value.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ValueError(f"Case {label!r} has an invalid original index: {index!r}.")
+        timestamp = _normalize_case_timestamp(value.get("timestamp"), label=label)
+        if index in used_indices:
+            raise ValueError(f"Case original index {index} is duplicated.")
+        if timestamp in used_timestamps:
+            raise ValueError(f"Case timestamp {timestamp} is duplicated.")
+        used_indices.add(index)
+        used_timestamps.add(timestamp)
+        cases.append({"label": label, "index": index, "timestamp": timestamp})
+    if not cases:
+        raise ValueError("Case report metadata contains no non-null selected cases.")
+    return report_dir, metadata, cases
+
+
+def _compare_baseline_values(left: Any, right: Any, path: str) -> None:
+    if isinstance(left, dict) and isinstance(right, dict):
+        if set(left) != set(right):
+            raise ValueError(f"Baseline metric structure differs at {path}.")
+        for key in left:
+            _compare_baseline_values(left[key], right[key], f"{path}.{key}")
+        return
+    if left is None and right is None:
+        return
+    if isinstance(left, bool) or isinstance(right, bool):
+        raise ValueError(f"Baseline metric at {path} must be numeric or null.")
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        if not math.isfinite(float(left)) or not math.isfinite(float(right)):
+            raise ValueError(f"Baseline metric at {path} must be finite.")
+        if not math.isclose(float(left), float(right), **_BASELINE_METRIC_TOLERANCE):
+            raise ValueError(
+                f"Baseline metrics differ at {path}: diffusion={left!r}, deterministic={right!r}."
+            )
+        return
+    raise ValueError(f"Baseline metric at {path} has incompatible values.")
+
+
+def _validate_diffusion_metrics_pair(
+    diffusion_metrics: dict[str, Any],
+    deterministic_metrics: dict[str, Any],
+    case_report_metadata: dict[str, Any],
+) -> None:
+    if diffusion_metrics.get("stage") != "diffusion" or diffusion_metrics.get("split") != "test":
+        raise ValueError("Diffusion metrics JSON must have stage='diffusion' and split='test'.")
+    if (
+        deterministic_metrics.get("stage") != "deterministic"
+        or deterministic_metrics.get("split") != "test"
+    ):
+        raise ValueError(
+            "Deterministic metrics JSON must have stage='deterministic' and split='test'."
+        )
+    diffusion_samples = diffusion_metrics.get("samples")
+    deterministic_samples = deterministic_metrics.get("samples")
+    if (
+        isinstance(diffusion_samples, bool)
+        or not isinstance(diffusion_samples, int)
+        or diffusion_samples <= 0
+    ):
+        raise ValueError("Diffusion metrics JSON has an invalid sample count.")
+    if diffusion_samples != deterministic_samples:
+        raise ValueError(
+            "Diffusion and deterministic metrics JSON sample counts differ: "
+            f"{diffusion_samples} != {deterministic_samples!r}."
+        )
+    for key in ("metrics_json_samples", "inference_samples"):
+        report_samples = case_report_metadata.get(key)
+        if report_samples is None:
+            continue
+        if isinstance(report_samples, bool) or not isinstance(report_samples, int):
+            raise ValueError(f"Case report metadata {key} must be an integer.")
+        if report_samples != diffusion_samples:
+            raise ValueError(
+                f"Case report metadata {key} does not match diffusion metrics samples: "
+                f"{report_samples} != {diffusion_samples}."
+            )
+    diffusion_baseline = diffusion_metrics.get("baseline_metrics")
+    deterministic_baseline = deterministic_metrics.get("baseline_metrics")
+    if not isinstance(diffusion_baseline, dict) or not isinstance(deterministic_baseline, dict):
+        raise ValueError("Both metrics JSON files must contain baseline_metrics.")
+    _compare_baseline_values(diffusion_baseline, deterministic_baseline, "baseline_metrics")
+
+
+def _require_checkpoint_path(value: Any, *, field: str) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Checkpoint field {field} is missing or empty.")
+    return Path(value).expanduser().resolve()
+
+
+def _checkpoint_sampling_settings(payload: dict[str, Any]) -> dict[str, float | int]:
+    if payload.get("stage") != "diffusion":
+        raise ValueError("Checkpoint must be a diffusion-stage bundle.")
+    config = payload.get("config")
+    if not isinstance(config, dict) or not isinstance(config.get("diffusion"), dict):
+        raise ValueError("Diffusion checkpoint does not embed config.diffusion.")
+    diffusion_config = config["diffusion"]
+    missing = [
+        key
+        for key in (*_DIFFUSION_SETTING_KEYS, "inference_batch_size")
+        if key not in diffusion_config
+    ]
+    if missing:
+        raise ValueError(
+            "Diffusion checkpoint config is missing sampling settings: " + ", ".join(missing)
+        )
+    settings: dict[str, float | int] = {}
+    for key in (*_DIFFUSION_SETTING_KEYS, "inference_batch_size"):
+        value = diffusion_config[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Diffusion checkpoint setting {key} must be numeric.")
+        settings[key] = value
+    for key in (
+        "sampler_steps",
+        "ensemble_members",
+        "member_chunk_size",
+        "seed",
+        "inference_batch_size",
+    ):
+        value = settings[key]
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f"Diffusion checkpoint setting {key} must be an integer.")
+        settings[key] = int(value)
+    if settings["sampler_steps"] < 2:
+        raise ValueError("Diffusion checkpoint sampler_steps must be at least 2.")
+    if settings["ensemble_members"] < 2:
+        raise ValueError("Diffusion checkpoint ensemble_members must be at least 2.")
+    if settings["member_chunk_size"] < 1 or settings["inference_batch_size"] < 1:
+        raise ValueError("Diffusion checkpoint chunk and inference batch sizes must be positive.")
+    if settings["seed"] < 0:
+        raise ValueError("Diffusion checkpoint seed cannot be negative.")
+    for key in ("sigma_min", "sigma_max", "rho"):
+        value = float(settings[key])
+        if not math.isfinite(value):
+            raise ValueError(f"Diffusion checkpoint setting {key} must be finite.")
+        settings[key] = value
+    if settings["sigma_min"] <= 0 or settings["sigma_max"] <= settings["sigma_min"]:
+        raise ValueError("Diffusion checkpoint requires 0 < sigma_min < sigma_max.")
+    if settings["rho"] <= 0:
+        raise ValueError("Diffusion checkpoint rho must be positive.")
+    return settings
+
+
+def _validate_diffusion_visualization_inputs(
+    *,
+    checkpoint_path: Path,
+    deterministic_checkpoint_path: Path,
+    case_report_metadata: dict[str, Any],
+    diffusion_metrics: dict[str, Any],
+    deterministic_metrics: dict[str, Any],
+    checkpoint_payload: dict[str, Any],
+) -> tuple[dict[str, float | int], Path]:
+    _validate_diffusion_metrics_pair(diffusion_metrics, deterministic_metrics, case_report_metadata)
+    metrics_diffusion_checkpoint = _require_checkpoint_path(
+        diffusion_metrics.get("checkpoint"), field="diffusion metrics checkpoint"
+    )
+    if metrics_diffusion_checkpoint != checkpoint_path:
+        raise ValueError(
+            "Diffusion metrics checkpoint does not match the requested checkpoint: "
+            f"{metrics_diffusion_checkpoint} != {checkpoint_path}."
+        )
+
+    settings = _checkpoint_sampling_settings(checkpoint_payload)
+    metrics_members = diffusion_metrics.get("ensemble_members")
+    if isinstance(metrics_members, bool) or not isinstance(metrics_members, int):
+        raise ValueError("Diffusion metrics JSON has an invalid ensemble_members value.")
+    if metrics_members != settings["ensemble_members"]:
+        raise ValueError(
+            "Diffusion metrics ensemble_members does not match checkpoint config.diffusion: "
+            f"{metrics_members} != {settings['ensemble_members']}."
+        )
+
+    report_checkpoint = _require_checkpoint_path(
+        case_report_metadata.get("checkpoint"), field="case report checkpoint"
+    )
+    deterministic_metrics_checkpoint = _require_checkpoint_path(
+        deterministic_metrics.get("checkpoint"), field="deterministic metrics checkpoint"
+    )
+    embedded_config = checkpoint_payload.get("config")
+    if not isinstance(embedded_config, dict) or not isinstance(
+        embedded_config.get("training"), dict
+    ):
+        raise ValueError("Diffusion checkpoint does not embed config.training.")
+    embedded_deterministic_checkpoint = _require_checkpoint_path(
+        embedded_config["training"].get("deterministic_checkpoint"),
+        field="checkpoint config.training.deterministic_checkpoint",
+    )
+    if deterministic_checkpoint_path != report_checkpoint:
+        raise ValueError(
+            "Deterministic metrics checkpoint does not match case report metadata: "
+            f"{deterministic_checkpoint_path} != {report_checkpoint}."
+        )
+    if embedded_deterministic_checkpoint != report_checkpoint:
+        raise ValueError(
+            "Diffusion checkpoint embedded deterministic checkpoint does not match case report: "
+            f"{embedded_deterministic_checkpoint} != {report_checkpoint}."
+        )
+    if deterministic_metrics_checkpoint != report_checkpoint:
+        raise ValueError(
+            "Deterministic metrics checkpoint does not match the case report checkpoint: "
+            f"{deterministic_metrics_checkpoint} != {report_checkpoint}."
+        )
+    return settings, report_checkpoint
+
+
+def _validate_case_test_indices(
+    cases: list[dict[str, Any]], test_times: list[np.datetime64]
+) -> None:
+    for case in cases:
+        index = case["index"]
+        if index >= len(test_times):
+            raise ValueError(
+                f"Case {case['label']!r} original index {index} is outside the test split "
+                f"with {len(test_times)} samples."
+            )
+        current_timestamp = str(test_times[index])
+        if current_timestamp != case["timestamp"]:
+            raise ValueError(
+                f"Case {case['label']!r} timestamp {case['timestamp']} does not match "
+                f"test split index {index}: {current_timestamp}."
+            )
+
+
+def _finite_metric(metrics: dict[str, Any], path: tuple[str, ...], source: str) -> float:
+    value: Any = metrics
+    for part in path:
+        if not isinstance(value, dict) or part not in value:
+            raise ValueError(f"{source} is missing {'.'.join(path)}.")
+        value = value[part]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{source} value {'.'.join(path)} must be a finite number.")
+    return float(value)
+
+
+def _optional_finite_metric(
+    metrics: dict[str, Any], path: tuple[str, ...], source: str
+) -> float | None:
+    value: Any = metrics
+    for part in path:
+        if not isinstance(value, dict) or part not in value:
+            raise ValueError(f"{source} is missing {'.'.join(path)}.")
+        value = value[part]
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{source} value {'.'.join(path)} must be finite or null.")
+    return float(value)
+
+
+def _metric_number(
+    metrics: dict[str, Any], region: str, key: str, *, source: str = "Metrics JSON"
+) -> float:
+    return _finite_metric(metrics, ("metrics", region, key), source)
+
+
+def _baseline_number(
+    metrics: dict[str, Any], region: str, key: str, *, source: str = "Metrics JSON"
+) -> float:
+    return _finite_metric(metrics, ("baseline_metrics", region, key), source)
+
+
+def _validate_diffusion_aggregate_metrics(
+    diffusion_metrics: dict[str, Any], deterministic_metrics: dict[str, Any]
+) -> None:
+    for region in _REGIONS:
+        for key in ("vector_rmse", "wind_speed_rmse"):
+            _metric_number(diffusion_metrics, region, key, source="Diffusion metrics JSON")
+            _metric_number(deterministic_metrics, region, key, source="Deterministic metrics JSON")
+            _baseline_number(diffusion_metrics, region, key, source="Diffusion metrics JSON")
+        for key, _ in _ERROR_COMPONENT_METRICS:
+            _metric_number(diffusion_metrics, region, key, source="Diffusion metrics JSON")
+            _metric_number(deterministic_metrics, region, key, source="Deterministic metrics JSON")
+            _baseline_number(diffusion_metrics, region, key, source="Diffusion metrics JSON")
+        for key in ("fair_crps", "spread", "spread_skill"):
+            _metric_number(diffusion_metrics, region, key, source="Diffusion metrics JSON")
+        _optional_finite_metric(
+            diffusion_metrics,
+            ("metrics", region, "spread_skill_correlation"),
+            "Diffusion metrics JSON",
+        )
+
+    speed_bins = diffusion_metrics.get("speed_bins")
+    if not isinstance(speed_bins, dict) or not speed_bins:
+        raise ValueError("Diffusion metrics JSON is missing speed_bins.")
+    for bin_key in speed_bins:
+        for key in ("vector_rmse", "wind_speed_rmse"):
+            _finite_metric(
+                diffusion_metrics,
+                ("speed_bins", bin_key, "metrics", "all", key),
+                "Diffusion metrics JSON",
+            )
+            _finite_metric(
+                deterministic_metrics,
+                ("speed_bins", bin_key, "metrics", "all", key),
+                "Deterministic metrics JSON",
+            )
+            _finite_metric(
+                diffusion_metrics,
+                ("speed_bins", bin_key, "baseline_metrics", "all", key),
+                "Diffusion metrics JSON",
+            )
+        for region in _REGIONS:
+            for key in (
+                "vector_squared_error_shares",
+                "baseline_vector_squared_error_shares",
+            ):
+                _finite_metric(
+                    diffusion_metrics,
+                    ("speed_bins", bin_key, key, region),
+                    "Diffusion metrics JSON",
+                )
+            _finite_metric(
+                deterministic_metrics,
+                ("speed_bins", bin_key, "vector_squared_error_shares", region),
+                "Deterministic metrics JSON",
+            )
+
+    monthly = diffusion_metrics.get("monthly")
+    if not isinstance(monthly, dict) or not monthly:
+        raise ValueError("Diffusion metrics JSON is missing monthly metrics.")
+    for month in monthly:
+        for region in _REGIONS:
+            _finite_metric(
+                diffusion_metrics,
+                ("monthly", month, "metrics", region, "vector_rmse"),
+                "Diffusion metrics JSON",
+            )
+            _finite_metric(
+                deterministic_metrics,
+                ("monthly", month, "metrics", region, "vector_rmse"),
+                "Deterministic metrics JSON",
+            )
+            _finite_metric(
+                diffusion_metrics,
+                ("monthly", month, "baseline_metrics", region, "vector_rmse"),
+                "Diffusion metrics JSON",
+            )
+
+
+def _plot_diffusion_aggregates(
+    diffusion_metrics: dict[str, Any],
+    deterministic_metrics: dict[str, Any],
+    output_dir: Path,
+) -> list[Path]:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    _validate_diffusion_aggregate_metrics(diffusion_metrics, deterministic_metrics)
+    colors = {"diffusion": "#1971c2", "deterministic": "#2b8a3e", "baseline": "#d9480f"}
+    outputs: list[Path] = []
+
+    figure, axes = plt.subplots(1, 2, figsize=(13, 5), constrained_layout=True)
+    positions = np.arange(len(_REGIONS))
+    width = 0.25
+    for axis, metric_key, title in (
+        (axes[0], "vector_rmse", "Overall vector RMSE (m/s)"),
+        (axes[1], "wind_speed_rmse", "Overall wind-speed RMSE (m/s)"),
+    ):
+        diffusion = [
+            _metric_number(diffusion_metrics, region, metric_key, source="Diffusion metrics JSON")
+            for region in _REGIONS
+        ]
+        deterministic = [
+            _metric_number(
+                deterministic_metrics, region, metric_key, source="Deterministic metrics JSON"
+            )
+            for region in _REGIONS
+        ]
+        baseline = [
+            _baseline_number(diffusion_metrics, region, metric_key, source="Diffusion metrics JSON")
+            for region in _REGIONS
+        ]
+        axis.bar(positions - width, diffusion, width, label="Diffusion", color=colors["diffusion"])
+        axis.bar(
+            positions,
+            deterministic,
+            width,
+            label="Deterministic",
+            color=colors["deterministic"],
+        )
+        axis.bar(
+            positions + width,
+            baseline,
+            width,
+            label="Raw baseline",
+            color=colors["baseline"],
+        )
+        axis.set_xticks(positions, _REGIONS)
+        axis.set_ylabel("m/s")
+        axis.set_title(title)
+        axis.grid(axis="y", alpha=0.25)
+        axis.legend()
+    figure.suptitle("Full-test JSON metrics: diffusion, deterministic and raw baseline")
+    for extension in ("png", "pdf"):
+        path = output_dir / f"aggregate_overall_region.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+
+    figure, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
+    flat_axes = axes.ravel()
+    for axis, (metric_key, title) in zip(flat_axes, _ERROR_COMPONENT_METRICS, strict=False):
+        diffusion = [
+            _metric_number(diffusion_metrics, region, metric_key, source="Diffusion metrics JSON")
+            for region in _REGIONS
+        ]
+        deterministic = [
+            _metric_number(
+                deterministic_metrics, region, metric_key, source="Deterministic metrics JSON"
+            )
+            for region in _REGIONS
+        ]
+        baseline = [
+            _baseline_number(diffusion_metrics, region, metric_key, source="Diffusion metrics JSON")
+            for region in _REGIONS
+        ]
+        axis.bar(positions - width, diffusion, width, label="Diffusion", color=colors["diffusion"])
+        axis.bar(
+            positions,
+            deterministic,
+            width,
+            label="Deterministic",
+            color=colors["deterministic"],
+        )
+        axis.bar(
+            positions + width,
+            baseline,
+            width,
+            label="Raw baseline",
+            color=colors["baseline"],
+        )
+        axis.axhline(0.0, color="#343a40", linewidth=0.8)
+        axis.set_xticks(positions, _REGIONS)
+        axis.set_title(title)
+        axis.grid(axis="y", alpha=0.25)
+        axis.legend(fontsize=8)
+    flat_axes[-1].axis("off")
+    figure.suptitle("Full-test error components: diffusion, deterministic and raw baseline")
+    for extension in ("png", "pdf"):
+        path = output_dir / f"aggregate_error_components.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+
+    bin_keys = list(diffusion_metrics.get("speed_bins", {}))
+    if not bin_keys:
+        raise ValueError("Diffusion metrics JSON is missing speed_bins.")
+    x = np.arange(len(bin_keys))
+    figure, axes = plt.subplots(2, 2, figsize=(15, 9), constrained_layout=True)
+    for axis, metric_key, title in (
+        (axes[0, 0], "vector_rmse", "Vector RMSE by true-speed bin"),
+        (axes[0, 1], "wind_speed_rmse", "Wind-speed RMSE by true-speed bin"),
+    ):
+        for name, metrics, color, source in (
+            ("Diffusion", diffusion_metrics, colors["diffusion"], "Diffusion metrics JSON"),
+            (
+                "Deterministic",
+                deterministic_metrics,
+                colors["deterministic"],
+                "Deterministic metrics JSON",
+            ),
+        ):
+            values = [
+                _finite_metric(
+                    metrics,
+                    ("speed_bins", key, "metrics", "all", metric_key),
+                    source,
+                )
+                for key in bin_keys
+            ]
+            axis.plot(x, values, marker="o", label=name, color=color)
+        baseline = [
+            _finite_metric(
+                diffusion_metrics,
+                ("speed_bins", key, "baseline_metrics", "all", metric_key),
+                "Diffusion metrics JSON",
+            )
+            for key in bin_keys
+        ]
+        axis.plot(
+            x, baseline, marker="x", linestyle="--", label="Raw baseline", color=colors["baseline"]
+        )
+        axis.set_xticks(x, [key.replace("speed_", "").replace("_", "-") for key in bin_keys])
+        axis.set_xlabel("True wind-speed bin (m/s)")
+        axis.set_ylabel("RMSE (m/s)")
+        axis.set_title(title)
+        axis.grid(True, alpha=0.25)
+        axis.legend(fontsize=8)
+    for region_index, region in enumerate(_REGIONS):
+        diffusion_shares = [
+            _finite_metric(
+                diffusion_metrics,
+                ("speed_bins", key, "vector_squared_error_shares", region),
+                "Diffusion metrics JSON",
+            )
+            for key in bin_keys
+        ]
+        deterministic_shares = [
+            _finite_metric(
+                deterministic_metrics,
+                ("speed_bins", key, "vector_squared_error_shares", region),
+                "Deterministic metrics JSON",
+            )
+            for key in bin_keys
+        ]
+        axes[1, 0].plot(
+            x,
+            diffusion_shares,
+            marker="o",
+            color=("#1971c2", "#2b8a3e", "#c92a2a")[region_index],
+            label=f"Diffusion {region}",
+        )
+        axes[1, 0].plot(
+            x,
+            deterministic_shares,
+            marker="x",
+            linestyle="--",
+            color=("#1971c2", "#2b8a3e", "#c92a2a")[region_index],
+            alpha=0.65,
+            label=f"Deterministic {region}",
+        )
+        baseline_shares = [
+            _finite_metric(
+                diffusion_metrics,
+                ("speed_bins", key, "baseline_vector_squared_error_shares", region),
+                "Diffusion metrics JSON",
+            )
+            for key in bin_keys
+        ]
+        axes[1, 1].plot(
+            x,
+            baseline_shares,
+            marker="o",
+            color=("#1971c2", "#2b8a3e", "#c92a2a")[region_index],
+            label=region,
+        )
+    for axis, title in (
+        (axes[1, 0], "Vector squared-error shares: diffusion vs deterministic"),
+        (axes[1, 1], "Raw-baseline vector squared-error shares"),
+    ):
+        axis.set_xticks(x, [key.replace("speed_", "").replace("_", "-") for key in bin_keys])
+        axis.set_xlabel("True wind-speed bin (m/s)")
+        axis.set_ylabel("Share of regional squared error")
+        axis.set_title(title)
+        axis.grid(True, alpha=0.25)
+        axis.legend(fontsize=7, ncol=2)
+    figure.suptitle("JSON-only speed-bin errors and error-share diagnostics")
+    for extension in ("png", "pdf"):
+        path = output_dir / f"aggregate_speed_bins.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+
+    months = list(diffusion_metrics.get("monthly", {}))
+    if not months:
+        raise ValueError("Diffusion metrics JSON is missing monthly metrics.")
+    figure, axes = plt.subplots(1, 3, figsize=(17, 5), constrained_layout=True)
+    for axis, region in zip(axes, _REGIONS, strict=True):
+        diffusion = [
+            _finite_metric(
+                diffusion_metrics,
+                ("monthly", month, "metrics", region, "vector_rmse"),
+                "Diffusion metrics JSON",
+            )
+            for month in months
+        ]
+        deterministic = [
+            _finite_metric(
+                deterministic_metrics,
+                ("monthly", month, "metrics", region, "vector_rmse"),
+                "Deterministic metrics JSON",
+            )
+            for month in months
+        ]
+        baseline = [
+            _finite_metric(
+                diffusion_metrics,
+                ("monthly", month, "baseline_metrics", region, "vector_rmse"),
+                "Diffusion metrics JSON",
+            )
+            for month in months
+        ]
+        axis.plot(months, diffusion, marker="o", label="Diffusion", color=colors["diffusion"])
+        axis.plot(
+            months,
+            deterministic,
+            marker="s",
+            label="Deterministic",
+            color=colors["deterministic"],
+        )
+        axis.plot(
+            months,
+            baseline,
+            marker="x",
+            linestyle="--",
+            label="Raw baseline",
+            color=colors["baseline"],
+        )
+        axis.set_title(f"Monthly vector RMSE: {region}")
+        axis.set_ylabel("m/s")
+        axis.tick_params(axis="x", rotation=45)
+        axis.grid(True, alpha=0.25)
+        axis.legend(fontsize=8)
+    figure.suptitle("Full-test monthly vector RMSE from evaluation JSON")
+    for extension in ("png", "pdf"):
+        path = output_dir / f"aggregate_monthly.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+
+    figure, axes = plt.subplots(1, 2, figsize=(13, 5), constrained_layout=True)
+    positions = np.arange(len(_REGIONS))
+    width = 0.34
+    fair_crps = [
+        _metric_number(diffusion_metrics, region, "fair_crps", source="Diffusion metrics JSON")
+        for region in _REGIONS
+    ]
+    spread = [
+        _metric_number(diffusion_metrics, region, "spread", source="Diffusion metrics JSON")
+        for region in _REGIONS
+    ]
+    vector_rmse = [
+        _metric_number(diffusion_metrics, region, "vector_rmse", source="Diffusion metrics JSON")
+        for region in _REGIONS
+    ]
+    axes[0].bar(positions - width / 2, fair_crps, width, label="Fair CRPS", color="#5f3dc4")
+    axes[0].bar(positions + width / 2, spread, width, label="Spread", color="#0c8599")
+    axes[0].plot(positions, vector_rmse, marker="o", color="#c92a2a", label="Vector RMSE")
+    axes[0].set_xticks(positions, _REGIONS)
+    axes[0].set_ylabel("m/s")
+    axes[0].set_title("Ensemble score and spread")
+    axes[0].grid(axis="y", alpha=0.25)
+    axes[0].legend()
+    spread_skill = [
+        _metric_number(diffusion_metrics, region, "spread_skill", source="Diffusion metrics JSON")
+        for region in _REGIONS
+    ]
+    correlation = [
+        _optional_finite_metric(
+            diffusion_metrics,
+            ("metrics", region, "spread_skill_correlation"),
+            "Diffusion metrics JSON",
+        )
+        for region in _REGIONS
+    ]
+    axes[1].bar(positions - width / 2, spread_skill, width, label="Spread/skill", color="#0c8599")
+    correlation_positions = [index for index, value in enumerate(correlation) if value is not None]
+    correlation_values = [value for value in correlation if value is not None]
+    axes[1].bar(
+        positions[correlation_positions] + width / 2,
+        correlation_values,
+        width,
+        label="Spread-skill correlation",
+        color="#e8590c",
+    )
+    axes[1].axhline(1.0, color="#343a40", linestyle=":", linewidth=1)
+    axes[1].set_xticks(positions, _REGIONS)
+    axes[1].set_title("Ensemble calibration diagnostics")
+    axes[1].grid(axis="y", alpha=0.25)
+    axes[1].legend()
+    figure.suptitle("Diffusion ensemble diagnostics from evaluation JSON")
+    for extension in ("png", "pdf"):
+        path = output_dir / f"aggregate_ensemble_diagnostics.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+    return outputs
+
+
+def _case_rmse(
+    prediction: np.ndarray,
+    target: np.ndarray,
+    *,
+    valid: np.ndarray,
+) -> float:
+    if not valid.any():
+        raise ValueError("Selected case has no finite target, baseline and prediction cells.")
+    squared_error = np.square(prediction - target, dtype=np.float64).sum(axis=0)
+    return float(np.sqrt(squared_error[valid].mean(dtype=np.float64)))
+
+
+def _plot_diffusion_case(
+    case: dict[str, Any],
+    target: np.ndarray,
+    baseline: np.ndarray,
+    deterministic_prediction: np.ndarray,
+    diffusion_mean: np.ndarray,
+    latitude: np.ndarray,
+    longitude: np.ndarray,
+    output_dir: Path,
+) -> list[Path]:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    figure, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
+    vectors = (
+        (target, "Target"),
+        (baseline, "Raw baseline"),
+        (diffusion_mean, "Diffusion ensemble mean"),
+    )
+    finite_speeds = [
+        np.linalg.norm(vector, axis=0)[np.isfinite(vector).all(axis=0)] for vector, _ in vectors
+    ]
+    speed_max = max((float(values.max()) for values in finite_speeds if values.size), default=1.0)
+    speed_max = speed_max if speed_max > 0 else 1.0
+    step = max(1, min(target.shape[-2:]) // 24)
+    lon_grid, lat_grid = np.meshgrid(longitude, latitude)
+    for axis, (vector, title) in zip(axes[0], vectors, strict=True):
+        speed = np.linalg.norm(vector, axis=0)
+        mesh = axis.pcolormesh(
+            longitude, latitude, speed, shading="auto", cmap="viridis", vmin=0, vmax=speed_max
+        )
+        axis.quiver(
+            lon_grid[::step, ::step],
+            lat_grid[::step, ::step],
+            vector[0, ::step, ::step],
+            vector[1, ::step, ::step],
+            color="#202020",
+        )
+        axis.set_title(title)
+        axis.set_xlabel("Longitude")
+        axis.set_ylabel("Latitude")
+        figure.colorbar(mesh, ax=axis, label="Wind speed (m/s)", shrink=0.8)
+
+    diffusion_error = np.linalg.norm(diffusion_mean - target, axis=0)
+    deterministic_error = np.linalg.norm(deterministic_prediction - target, axis=0)
+    baseline_error = np.linalg.norm(baseline - target, axis=0)
+    error_max = max(
+        float(np.nanmax(values))
+        for values in (diffusion_error, deterministic_error, baseline_error)
+    )
+    error_max = error_max if math.isfinite(error_max) and error_max > 0 else 1.0
+    change = diffusion_error - deterministic_error
+    change_limit = float(np.nanmax(np.abs(change)))
+    change_limit = change_limit if math.isfinite(change_limit) and change_limit > 0 else 1.0
+    rasters = (
+        (diffusion_error, "Diffusion vector error", "magma", 0, error_max),
+        (baseline_error, "Raw baseline vector error", "magma", 0, error_max),
+        (
+            change,
+            "Diffusion error - deterministic error",
+            "RdBu_r",
+            -change_limit,
+            change_limit,
+        ),
+    )
+    for axis, (field, title, cmap, minimum, maximum) in zip(axes[1], rasters, strict=True):
+        mesh = axis.pcolormesh(
+            longitude,
+            latitude,
+            field,
+            shading="auto",
+            cmap=cmap,
+            vmin=minimum,
+            vmax=maximum,
+        )
+        axis.set_title(title)
+        axis.set_xlabel("Longitude")
+        axis.set_ylabel("Latitude")
+        figure.colorbar(mesh, ax=axis, label="m/s", shrink=0.8)
+    figure.suptitle(f"{case['label']}: {case['timestamp']} | seed={case['seed']}")
+    outputs: list[Path] = []
+    for extension in ("png", "pdf"):
+        path = output_dir / f"case_{case['label']}.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+    return outputs
+
+
+def visualize_diffusion(
+    config: ProjectConfig,
+    *,
+    checkpoint: str | Path,
+    metrics_json: str | Path,
+    base_metrics_json: str | Path,
+    case_report: str | Path,
+    output_dir: str | Path,
+) -> dict[str, Path]:
+    """Plot JSON aggregates and sample only the fixed cases in a deterministic report."""
+
+    checkpoint_path = Path(checkpoint).expanduser().resolve()
+    diffusion_metrics_path = Path(metrics_json).expanduser().resolve()
+    deterministic_metrics_path = Path(base_metrics_json).expanduser().resolve()
+    report_dir, report_metadata, cases = load_fixed_cases(case_report)
+    diffusion_metrics = _read_json_mapping(diffusion_metrics_path, "diffusion metrics JSON")
+    deterministic_metrics = _read_json_mapping(
+        deterministic_metrics_path, "deterministic metrics JSON"
+    )
+    checkpoint_payload = load_checkpoint_payload(checkpoint_path)
+    settings, deterministic_checkpoint_path = _validate_diffusion_visualization_inputs(
+        checkpoint_path=checkpoint_path,
+        deterministic_checkpoint_path=_require_checkpoint_path(
+            deterministic_metrics.get("checkpoint"), field="deterministic metrics checkpoint"
+        ),
+        case_report_metadata=report_metadata,
+        diffusion_metrics=diffusion_metrics,
+        deterministic_metrics=deterministic_metrics,
+        checkpoint_payload=checkpoint_payload,
+    )
+
+    device = resolve_device("cuda")
+    catalog = NetCDFCatalog(config)
+    inference = WindInference(
+        "diffusion",
+        str(checkpoint_path),
+        device,
+        settings,
+        config,
+    )
+    expected_grid = inference.payload["grid"]
+    if list(catalog.shape) != expected_grid["shape"]:
+        raise ValueError(
+            f"Checkpoint grid {expected_grid['shape']} does not match data grid {catalog.shape}."
+        )
+    if not np.allclose(catalog.high_lat, expected_grid["latitude"].numpy()) or not np.allclose(
+        catalog.high_lon, expected_grid["longitude"].numpy()
+    ):
+        raise ValueError("Checkpoint coordinates do not match source target coordinates.")
+
+    test_times = catalog.times_for_split("test")
+    _validate_case_test_indices(cases, test_times)
+    selected_times = [np.datetime64(case["timestamp"], "s") for case in cases]
+    dataset = UVDownscalerDataset(catalog, "test", inference.statistics)
+    dataset.times = selected_times
+    if config.data.cache_high_res:
+        catalog.ensure_high_res_cached(selected_times)
+
+    destination = Path(output_dir).expanduser().resolve()
+    figures_dir = destination / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    diffusion_copy = destination / "diffusion_metrics.json"
+    deterministic_copy = destination / "deterministic_metrics.json"
+    shutil.copyfile(diffusion_metrics_path, diffusion_copy)
+    shutil.copyfile(deterministic_metrics_path, deterministic_copy)
+    aggregate_outputs = _plot_diffusion_aggregates(
+        diffusion_metrics, deterministic_metrics, figures_dir
+    )
+
+    loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
+    case_summaries: list[dict[str, Any]] = []
+    case_outputs: list[Path] = []
+    try:
+        with torch.no_grad():
+            for case, batch in zip(cases, loader, strict=True):
+                deterministic_pair = inference.deterministic_prediction(batch)
+                deterministic_prediction = deterministic_pair[0][0].detach().cpu().numpy()
+                batch_index = case["index"] // int(settings["inference_batch_size"])
+                seed = diffusion_batch_seed(int(settings["seed"]), batch_index)
+                members, diffusion_mean = inference.diffusion_ensemble(
+                    batch, seed=seed, deterministic=deterministic_pair
+                )
+                if members.shape[0] != settings["ensemble_members"]:
+                    raise ValueError(
+                        f"Case {case['label']!r} diffusion member count {members.shape[0]} "
+                        f"does not match checkpoint ensemble_members {settings['ensemble_members']}."
+                    )
+                diffusion_mean_array = diffusion_mean[0].detach().cpu().numpy()
+                target = batch["raw_target"][0].numpy()
+                baseline = batch["raw_baseline"][0].numpy()
+                valid = (
+                    np.isfinite(target).all(axis=0)
+                    & np.isfinite(baseline).all(axis=0)
+                    & np.isfinite(deterministic_prediction).all(axis=0)
+                    & np.isfinite(diffusion_mean_array).all(axis=0)
+                )
+                diffusion_rmse = _case_rmse(diffusion_mean_array, target, valid=valid)
+                deterministic_rmse = _case_rmse(deterministic_prediction, target, valid=valid)
+                baseline_rmse = _case_rmse(baseline, target, valid=valid)
+                case_with_seed = {**case, "seed": seed, "batch_index": batch_index}
+                case_outputs.extend(
+                    _plot_diffusion_case(
+                        case_with_seed,
+                        target,
+                        baseline,
+                        deterministic_prediction,
+                        diffusion_mean_array,
+                        catalog.high_lat,
+                        catalog.high_lon,
+                        figures_dir,
+                    )
+                )
+                case_summaries.append(
+                    {
+                        "label": case["label"],
+                        "index": case["index"],
+                        "timestamp": case["timestamp"],
+                        "batch_index": batch_index,
+                        "seed": seed,
+                        "diffusion_vector_rmse_mps": diffusion_rmse,
+                        "deterministic_vector_rmse_mps": deterministic_rmse,
+                        "baseline_vector_rmse_mps": baseline_rmse,
+                        "diffusion_minus_deterministic_rmse_mps": (
+                            diffusion_rmse - deterministic_rmse
+                        ),
+                        "diffusion_rmse_change_percent_vs_deterministic": (
+                            100.0 * (diffusion_rmse - deterministic_rmse) / deterministic_rmse
+                            if deterministic_rmse
+                            else None
+                        ),
+                    }
+                )
+    finally:
+        close_worker_files(dataset)
+
+    case_summary_path = destination / "case_summary.json"
+    case_summary_path.write_text(
+        json.dumps(
+            {
+                "cases": case_summaries,
+                "metric_definitions": {
+                    "vector_rmse": "sqrt(mean((prediction_u-target_u)^2 + (prediction_v-target_v)^2))",
+                    "diffusion_minus_deterministic_rmse": "diffusion RMSE minus embedded deterministic RMSE",
+                },
+            },
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    metadata_path = destination / "metadata.json"
+    output_files = [
+        diffusion_copy,
+        deterministic_copy,
+        case_summary_path,
+        *aggregate_outputs,
+        *case_outputs,
+    ]
+    metadata = {
+        "created_at_utc": datetime.now(UTC).isoformat(),
+        "inputs": {
+            "diffusion_checkpoint": str(checkpoint_path),
+            "deterministic_checkpoint": str(deterministic_checkpoint_path),
+            "diffusion_metrics_json": str(diffusion_metrics_path),
+            "deterministic_metrics_json": str(deterministic_metrics_path),
+            "case_report": str(report_dir),
+            "case_report_metadata": str(report_dir / "metadata.json"),
+        },
+        "copied_metrics": {
+            "diffusion": str(diffusion_copy),
+            "deterministic": str(deterministic_copy),
+        },
+        "diffusion_sampling": {
+            key: settings[key] for key in (*_DIFFUSION_SETTING_KEYS, "inference_batch_size")
+        },
+        "case_sampling": {
+            "source": "case_selection.selected non-null cases only",
+            "seed_rule": "seed = checkpoint diffusion.seed + (original_index // inference_batch_size)",
+            "diffusion_ensemble_calls": len(case_summaries),
+            "embedded_deterministic_predictions": len(case_summaries),
+        },
+        "cases": case_summaries,
+        "validation": {
+            "diffusion_stage_and_split": True,
+            "deterministic_stage_and_split": True,
+            "metric_samples_match": True,
+            "baseline_metrics_match": True,
+            "diffusion_checkpoint_matches_metrics": True,
+            "deterministic_checkpoint_matches_case_report": True,
+            "embedded_deterministic_checkpoint_matches_case_report": True,
+            "ensemble_members_match_checkpoint": True,
+            "case_indices_and_timestamps_match_test_split": True,
+        },
+        "case_summary": str(case_summary_path),
+        "output_files": [str(path) for path in output_files],
+    }
+    metadata_path.write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "metadata": metadata_path,
+        "case_summary": case_summary_path,
+        "diffusion_metrics": diffusion_copy,
+        "deterministic_metrics": deterministic_copy,
         "figures": figures_dir,
     }

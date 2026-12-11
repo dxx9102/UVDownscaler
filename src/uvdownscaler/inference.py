@@ -122,13 +122,21 @@ class WindInference:
 
     @torch.no_grad()
     def diffusion_ensemble(
-        self, batch: dict[str, Tensor], *, members: int | None = None, seed: int | None = None
+        self,
+        batch: dict[str, Tensor],
+        *,
+        members: int | None = None,
+        seed: int | None = None,
+        deterministic: tuple[Tensor, Tensor] | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Return physical ensemble members and their physical ensemble mean."""
+        """Return ensemble members, optionally reusing a computed deterministic pair."""
 
         if not isinstance(self.model, EDMPrecond) or self.residual_statistics is None:
             raise ConfigurationError("diffusion_ensemble requires a diffusion checkpoint.")
-        deterministic_prediction, deterministic_residual = self.deterministic_prediction(batch)
+        if deterministic is None:
+            deterministic_prediction, deterministic_residual = self.deterministic_prediction(batch)
+        else:
+            deterministic_prediction, deterministic_residual = deterministic
         moved = {key: value.to(self.device) for key, value in batch.items()}
         base_condition = build_deterministic_input(moved["wind"], moved["terrain"], moved["mask"])
         condition = torch.cat((base_condition, deterministic_residual), dim=1)

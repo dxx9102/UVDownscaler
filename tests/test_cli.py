@@ -114,3 +114,50 @@ def test_prepare_residual_statistics_cli_passes_arguments(
     assert checkpoint_path == checkpoint
     assert force is True
     assert "residual statistics: prepared" in capsys.readouterr().out
+
+
+def test_visualize_diffusion_cli_passes_required_fixed_case_inputs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n",
+        encoding="utf-8",
+    )
+    calls = []
+
+    def visualize(config, **kwargs):
+        calls.append((config, kwargs))
+        return {"metadata": tmp_path / "metadata.json"}
+
+    monkeypatch.setattr("uvdownscaler.cli.visualize_diffusion", visualize)
+    monkeypatch.setenv("UVDOWNSCALER_DATA_ROOT", str(tmp_path))
+    code = main(
+        [
+            "visualize-diffusion",
+            "--config",
+            str(config_path),
+            "--checkpoint",
+            "diffusion.ckpt",
+            "--metrics-json",
+            "diffusion.json",
+            "--base-metrics-json",
+            "deterministic.json",
+            "--case-report",
+            "case-report",
+            "--output-dir",
+            "output",
+        ]
+    )
+
+    assert code == 0
+    assert len(calls) == 1
+    _, kwargs = calls[0]
+    assert kwargs == {
+        "checkpoint": "diffusion.ckpt",
+        "metrics_json": Path("diffusion.json"),
+        "base_metrics_json": Path("deterministic.json"),
+        "case_report": Path("case-report"),
+        "output_dir": Path("output"),
+    }

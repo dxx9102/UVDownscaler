@@ -23,7 +23,7 @@ from uvdownscaler.errors import UVDownscalerError
 from uvdownscaler.evaluation import evaluate_split, write_metrics
 from uvdownscaler.prediction import predict_split
 from uvdownscaler.training import prepare_residual_statistics, train_stage
-from uvdownscaler.visualization import visualize_deterministic
+from uvdownscaler.visualization import visualize_deterministic, visualize_diffusion
 
 _SCIENTIFIC_NOTATION_PATTERN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+")
 
@@ -128,6 +128,17 @@ def build_parser() -> argparse.ArgumentParser:
     visualize_parser.add_argument("--output-dir", type=Path, required=True)
     visualize_parser.add_argument("--limit", type=int, help="Use only the first N test times")
 
+    diffusion_visualize_parser = subparsers.add_parser(
+        "visualize-diffusion",
+        help="Plot diffusion JSON aggregates and fixed deterministic-report cases",
+    )
+    _add_common_config(diffusion_visualize_parser)
+    diffusion_visualize_parser.add_argument("--checkpoint", required=True)
+    diffusion_visualize_parser.add_argument("--metrics-json", type=Path, required=True)
+    diffusion_visualize_parser.add_argument("--base-metrics-json", type=Path, required=True)
+    diffusion_visualize_parser.add_argument("--case-report", type=Path, required=True)
+    diffusion_visualize_parser.add_argument("--output-dir", type=Path, required=True)
+
     predict_parser = subparsers.add_parser("predict", help="Write CF-style prediction NetCDF")
     _add_common_config(predict_parser)
     predict_parser.add_argument("--stage", choices=("deterministic", "diffusion"), required=True)
@@ -200,6 +211,16 @@ def main(argv: list[str] | None = None) -> int:
                 metrics_json=args.metrics_json,
                 output_dir=args.output_dir,
                 limit=args.limit,
+            )
+            print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
+        elif args.command == "visualize-diffusion":
+            paths = visualize_diffusion(
+                config,
+                checkpoint=args.checkpoint,
+                metrics_json=args.metrics_json,
+                base_metrics_json=args.base_metrics_json,
+                case_report=args.case_report,
+                output_dir=args.output_dir,
             )
             print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
         elif args.command == "predict":

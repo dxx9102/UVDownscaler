@@ -599,6 +599,37 @@ scripts/submit_deterministic_visualization_yhbatch.sh \
 `--limit N`；该选项只限制 GPU 样本推理，不会改变来源 JSON 的汇总范围。绘图依赖
 `matplotlib>=3.8,<4.0`，已加入 `pyproject.toml` 和 `environment.yml`。
 
+## 扩散结果可视化
+
+扩散可视化复用已经生成的两份测试集评估 JSON：扩散集合均值指标通过
+`--metrics-json` 提供，确定性 base 指标通过 `--base-metrics-json` 提供，两者均必填。
+总体区域、误差分量、真值风速分箱、月度指标、误差占比和 ensemble diagnostics 图完全
+读取 JSON，不重新计算全量扩散测试集。脚本会校验两份 JSON 的 stage、split、样本数、
+baseline 指标容差、checkpoint 来源以及 checkpoint 内嵌的确定性模型和采样设置。
+
+固定案例只从 `--case-report` 指向的确定性可视化报告读取，即
+`<case-report>/metadata.json` 中 `case_selection.selected` 的非空案例。报告必须声明
+`inference_split=test`；每个案例的原始 index 和 ISO timestamp 必须唯一，并与当前 test
+split 对应。可视化不提供 `--limit`，不会遍历或采样未选案例。每个固定案例只执行一次
+`diffusion_ensemble`，并使用
+`seed=checkpoint.diffusion.seed+(original_index//inference_batch_size)` 复现评估 seed；
+嵌入确定性预测只计算一次并复用给扩散采样。
+
+输出目录包含 aggregate PNG/PDF（overall、MAE/u-v bias/方向误差分量、speed bins、
+monthly、error shares、ensemble diagnostics）、每个案例的 compact PNG/PDF、
+`case_summary.json`、`metadata.json`，以及两份输入 metrics JSON 的副本。
+`metadata.json` 记录绝对输入路径、checkpoint 采样设置、案例清单、校验状态和全部输出文件。
+手动运行下面的 submit wrapper 时，它会创建
+`reports/diffusion-visualization-<timestamp>/` 和 `logs/`，再调用 `yhbatch` 提交 GPU 作业：
+
+```bash
+scripts/submit_diffusion_visualization_yhbatch.sh \
+  --checkpoint outputs/diffusion-YYYYMMDD-HHMMSS/checkpoints/diffusion.ckpt \
+  --metrics-json outputs/diffusion-evaluation-YYYYMMDD-HHMMSS/metrics/diffusion_test.json \
+  --base-metrics-json outputs/deterministic-evaluation-YYYYMMDD-HHMMSS/metrics/deterministic_test.json \
+  --case-report reports/deterministic-visualization-YYYYMMDD-HHMMSS
+```
+
 ## 常用覆盖
 
 YAML 值可用 `--set section.key=value` 覆盖，也支持双卡 DDP：
