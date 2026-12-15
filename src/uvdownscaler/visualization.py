@@ -2031,3 +2031,251 @@ def visualize_diffusion(
         "deterministic_metrics": deterministic_copy,
         "figures": figures_dir,
     }
+
+
+def _validate_comparison_inputs(
+    *,
+    case_report_metadata: dict[str, Any],
+    checkpoint_payload: dict[str, Any],
+) -> tuple[dict[str, float | int], Path]:
+    """Validate the diffusion bundle and deterministic checkpoint for case comparison."""
+
+    settings = _checkpoint_sampling_settings(checkpoint_payload)
+    report_checkpoint = _require_checkpoint_path(
+        case_report_metadata.get("checkpoint"), field="case report checkpoint"
+    )
+    embedded_config = checkpoint_payload.get("config")
+    if not isinstance(embedded_config, dict) or not isinstance(
+        embedded_config.get("training"), dict
+    ):
+        raise ValueError("Diffusion checkpoint does not embed config.training.")
+    embedded_checkpoint = _require_checkpoint_path(
+        embedded_config["training"].get("deterministic_checkpoint"),
+        field="checkpoint config.training.deterministic_checkpoint",
+    )
+    if embedded_checkpoint != report_checkpoint:
+        raise ValueError(
+            "Diffusion checkpoint embedded deterministic checkpoint does not match case report: "
+            f"{embedded_checkpoint} != {report_checkpoint}."
+        )
+    return settings, report_checkpoint
+
+
+def _plot_comparison_case(
+    case: dict[str, Any],
+    target: np.ndarray,
+    baseline: np.ndarray,
+    deterministic_prediction: np.ndarray,
+    diffusion_mean: np.ndarray,
+    latitude: np.ndarray,
+    longitude: np.ndarray,
+    output_dir: Path,
+) -> list[Path]:
+    """Plot one selected case with four shared-scale wind fields."""
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+
+    raw_vectors = (
+        (target, "Target"),
+        (baseline, "Bilinear baseline"),
+        (deterministic_prediction, "Deterministic downscaling"),
+        (diffusion_mean, "Diffusion ensemble mean"),
+    )
+    finite_cells = np.logical_and.reduce(
+        [np.isfinite(vector).all(axis=0) for vector, _ in raw_vectors]
+    )
+    if not finite_cells.any():
+        raise ValueError(f"Case {case['label']!r} has no finite cells to plot.")
+    vectors = tuple(
+        (np.where(finite_cells[None, ...], vector, np.nan), title) for vector, title in raw_vectors
+    )
+    speeds = [np.linalg.norm(vector, axis=0)[finite_cells] for vector, _ in vectors]
+    speed_max = max(float(values.max()) for values in speeds)
+    speed_limit = speed_max if speed_max > 0 else 1.0
+    coordinate_span = max(float(np.ptp(longitude)), float(np.ptp(latitude)))
+    if not math.isfinite(coordinate_span) or coordinate_span <= 0:
+        raise ValueError("Case comparison requires finite coordinates with nonzero span.")
+    # Using xy units makes equal wind speeds render as equal arrow lengths in every panel.
+    quiver_scale = speed_limit / (0.08 * coordinate_span)
+    step = max(1, min(target.shape[-2:]) // 24)
+    lon_grid, lat_grid = np.meshgrid(longitude, latitude)
+
+    figure, axes = plt.subplots(2, 2, figsize=(15, 9), constrained_layout=True)
+    for axis, (vector, title) in zip(axes.flat, vectors, strict=True):
+        speed = np.linalg.norm(vector, axis=0)
+        axis.pcolormesh(
+            longitude,
+            latitude,
+            speed,
+            shading="auto",
+            cmap="viridis",
+            vmin=0,
+            vmax=speed_limit,
+        )
+        axis.quiver(
+            lon_grid[::step, ::step],
+            lat_grid[::step, ::step],
+            np.ma.masked_invalid(vector[0, ::step, ::step]),
+            np.ma.masked_invalid(vector[1, ::step, ::step]),
+            color="#202020",
+            angles="xy",
+            scale_units="xy",
+            scale=quiver_scale,
+        )
+        axis.set_title(title)
+        axis.set_xlabel("Longitude")
+        axis.set_ylabel("Latitude")
+    figure.colorbar(
+        ScalarMappable(norm=Normalize(vmin=0, vmax=speed_limit), cmap="viridis"),
+        ax=axes.ravel().tolist(),
+        label="Wind speed (m/s)",
+        shrink=0.8,
+    )
+    figure.suptitle(f"{case['label']}: {case['timestamp']} | seed={case['seed']}")
+    outputs: list[Path] = []
+    for extension in ("png", "pdf"):
+        path = output_dir / f"{case['label']}.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+    return outputs
+
+
+def visualize_comparison(
+    config: ProjectConfig,
+    *,
+    checkpoint: str | Path,
+    case_report: str | Path,
+    output_dir: str | Path,
+) -> dict[str, Path]:
+    """Plot fixed deterministic-selected cases with all four wind fields."""
+
+    checkpoint_path = Path(checkpoint).expanduser().resolve()
+    report_dir, report_metadata, cases = load_fixed_cases(case_report)
+    checkpoint_payload = load_checkpoint_payload(checkpoint_path)
+    settings, deterministic_checkpoint_path = _validate_comparison_inputs(
+        case_report_metadata=report_metadata,
+        checkpoint_payload=checkpoint_payload,
+    )
+
+    device = resolve_device("cuda")
+    catalog = NetCDFCatalog(config)
+    inference = WindInference(
+        "diffusion",
+        str(checkpoint_path),
+        device,
+        settings,
+        config,
+    )
+    expected_grid = inference.payload["grid"]
+    if list(catalog.shape) != expected_grid["shape"]:
+        raise ValueError(
+            f"Checkpoint grid {expected_grid['shape']} does not match data grid {catalog.shape}."
+        )
+    if not np.allclose(catalog.high_lat, expected_grid["latitude"].numpy()) or not np.allclose(
+        catalog.high_lon, expected_grid["longitude"].numpy()
+    ):
+        raise ValueError("Checkpoint coordinates do not match source target coordinates.")
+
+    test_times = catalog.times_for_split("test")
+    _validate_case_test_indices(cases, test_times)
+    selected_times = [np.datetime64(case["timestamp"], "s") for case in cases]
+    dataset = UVDownscalerDataset(catalog, "test", inference.statistics)
+    dataset.times = selected_times
+    if config.data.cache_high_res:
+        catalog.ensure_high_res_cached(selected_times)
+
+    destination = Path(output_dir).expanduser().resolve()
+    figures_dir = destination / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
+    case_records: list[dict[str, Any]] = []
+    output_files: list[Path] = []
+    try:
+        with torch.no_grad():
+            for case, batch in zip(cases, loader, strict=True):
+                deterministic_pair = inference.deterministic_prediction(batch)
+                deterministic_prediction = deterministic_pair[0][0].detach().cpu().numpy()
+                batch_index = case["index"] // int(settings["inference_batch_size"])
+                seed = diffusion_batch_seed(int(settings["seed"]), batch_index)
+                members, diffusion_mean = inference.diffusion_ensemble(
+                    batch, seed=seed, deterministic=deterministic_pair
+                )
+                if members.shape[0] != settings["ensemble_members"]:
+                    raise ValueError(
+                        f"Case {case['label']!r} diffusion member count {members.shape[0]} "
+                        f"does not match checkpoint ensemble_members {settings['ensemble_members']}."
+                    )
+                diffusion_mean_array = diffusion_mean[0].detach().cpu().numpy()
+                target = batch["raw_target"][0].numpy()
+                baseline = batch["raw_baseline"][0].numpy()
+                case_with_seed = {**case, "seed": seed, "batch_index": batch_index}
+                case_outputs = _plot_comparison_case(
+                    case_with_seed,
+                    target,
+                    baseline,
+                    deterministic_prediction,
+                    diffusion_mean_array,
+                    catalog.high_lat,
+                    catalog.high_lon,
+                    figures_dir,
+                )
+                output_files.extend(case_outputs)
+                case_records.append(
+                    {
+                        "label": case["label"],
+                        "index": case["index"],
+                        "timestamp": case["timestamp"],
+                        "batch_index": batch_index,
+                        "seed": seed,
+                        "figures": [str(path) for path in case_outputs],
+                    }
+                )
+    finally:
+        close_worker_files(dataset)
+
+    metadata_path = destination / "metadata.json"
+    metadata = {
+        "created_at_utc": datetime.now(UTC).isoformat(),
+        "inputs": {
+            "diffusion_checkpoint": str(checkpoint_path),
+            "deterministic_checkpoint": str(deterministic_checkpoint_path),
+            "case_report": str(report_dir),
+            "case_report_metadata": str(report_dir / "metadata.json"),
+        },
+        "panel_order": [
+            "target",
+            "bilinear_baseline",
+            "deterministic",
+            "diffusion_ensemble_mean",
+        ],
+        "diffusion_sampling": {
+            key: settings[key] for key in (*_DIFFUSION_SETTING_KEYS, "inference_batch_size")
+        },
+        "case_sampling": {
+            "source": "case_selection.selected non-null cases only",
+            "seed_rule": "seed = checkpoint diffusion.seed + (original_index // inference_batch_size)",
+            "diffusion_ensemble_calls": len(case_records),
+            "embedded_deterministic_predictions": len(case_records),
+        },
+        "cases": case_records,
+        "validation": {
+            "case_report_split_is_test": True,
+            "embedded_deterministic_checkpoint_matches_case_report": True,
+            "ensemble_members_match_checkpoint": True,
+            "case_indices_and_timestamps_match_test_split": True,
+            "grid_and_coordinates_match_checkpoint": True,
+        },
+        "output_files": [str(path) for path in output_files],
+    }
+    metadata_path.write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    return {"metadata": metadata_path, "figures": figures_dir}

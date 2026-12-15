@@ -630,6 +630,28 @@ scripts/submit_diffusion_visualization_yhbatch.sh \
   --case-report reports/deterministic-visualization-YYYYMMDD-HHMMSS
 ```
 
+## 四模型样例对比可视化
+
+`uvdownscaler visualize-comparison` 使用与扩散可视化相同的扩散 checkpoint 和确定性
+可视化报告，不需要两份指标 JSON。案例只读取 `--case-report` 中
+`case_selection.selected` 的非空项；确定性模型 checkpoint 取自该报告，并与扩散
+checkpoint 内嵌的确定性模型核对。每个案例生成一张 PNG/PDF，按目标、双线性基线、
+确定性模型、扩散集合均值的顺序排成 2x2 面板，四幅风场共享风速色标、箭头尺度、
+经纬度范围和有限值掩膜。扩散结果使用 checkpoint 采样设置下的集合均值，种子沿用
+`checkpoint.diffusion.seed + original_index // inference_batch_size`；每个固定案例
+只执行一次确定性前向，并将结果复用给扩散采样。
+
+输出目录包含 `figures/<label>.png|pdf` 和 `metadata.json`，后者记录绝对输入路径、
+模型来源、案例映射、种子、采样设置和输出文件。该命令不生成汇总图，也不改变现有
+`visualize-diffusion` 输出。提交包装器会创建
+`reports/comparison-visualization-<timestamp>/` 和 `logs/`，再通过 `yhbatch` 提交：
+
+```bash
+scripts/submit_comparison_visualization_yhbatch.sh \
+  --checkpoint outputs/diffusion-YYYYMMDD-HHMMSS/checkpoints/diffusion.ckpt \
+  --case-report reports/deterministic-visualization-YYYYMMDD-HHMMSS
+```
+
 ## 常用覆盖
 
 YAML 值可用 `--set section.key=value` 覆盖，也支持双卡 DDP：

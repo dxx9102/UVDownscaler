@@ -23,7 +23,11 @@ from uvdownscaler.errors import UVDownscalerError
 from uvdownscaler.evaluation import evaluate_split, write_metrics
 from uvdownscaler.prediction import predict_split
 from uvdownscaler.training import prepare_residual_statistics, train_stage
-from uvdownscaler.visualization import visualize_deterministic, visualize_diffusion
+from uvdownscaler.visualization import (
+    visualize_comparison,
+    visualize_deterministic,
+    visualize_diffusion,
+)
 
 _SCIENTIFIC_NOTATION_PATTERN = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+")
 
@@ -139,6 +143,15 @@ def build_parser() -> argparse.ArgumentParser:
     diffusion_visualize_parser.add_argument("--case-report", type=Path, required=True)
     diffusion_visualize_parser.add_argument("--output-dir", type=Path, required=True)
 
+    comparison_visualize_parser = subparsers.add_parser(
+        "visualize-comparison",
+        help="Plot deterministic-selected cases with target, bilinear and both models",
+    )
+    _add_common_config(comparison_visualize_parser)
+    comparison_visualize_parser.add_argument("--checkpoint", required=True)
+    comparison_visualize_parser.add_argument("--case-report", type=Path, required=True)
+    comparison_visualize_parser.add_argument("--output-dir", type=Path, required=True)
+
     predict_parser = subparsers.add_parser("predict", help="Write CF-style prediction NetCDF")
     _add_common_config(predict_parser)
     predict_parser.add_argument("--stage", choices=("deterministic", "diffusion"), required=True)
@@ -219,6 +232,14 @@ def main(argv: list[str] | None = None) -> int:
                 checkpoint=args.checkpoint,
                 metrics_json=args.metrics_json,
                 base_metrics_json=args.base_metrics_json,
+                case_report=args.case_report,
+                output_dir=args.output_dir,
+            )
+            print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
+        elif args.command == "visualize-comparison":
+            paths = visualize_comparison(
+                config,
+                checkpoint=args.checkpoint,
                 case_report=args.case_report,
                 output_dir=args.output_dir,
             )
