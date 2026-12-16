@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -296,13 +297,14 @@ def evaluate_split(
     split: str,
     device_request: str = "auto",
     limit: int | None = None,
+    metric_mask: Callable[[dict[str, Tensor]], Tensor] | None = None,
+    metric_mask_label: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate one split and return all/land/sea metrics."""
 
     device = resolve_device(device_request)
     # Resolve once so the recorded provenance exactly matches the path loaded below.
     checkpoint_path = Path(checkpoint).expanduser().resolve()
-    catalog = NetCDFCatalog(config)
     diffusion_values: dict[str, float | int] = {
         "sampler_steps": config.diffusion.sampler_steps,
         "ensemble_members": config.diffusion.ensemble_members,
@@ -313,6 +315,10 @@ def evaluate_split(
         "rho": config.diffusion.rho,
     }
     inference = WindInference(stage, str(checkpoint_path), device, diffusion_values, config)
+    # The checkpoint defines static-field semantics; configuration supplies the file location.
+    if hasattr(inference, "feature_set"):
+        config.data.static_feature_set = inference.feature_set
+    catalog = NetCDFCatalog(config)
     if list(catalog.shape) != inference.payload["grid"]["shape"]:
         raise ValueError(
             f"Checkpoint grid shape {inference.payload['grid']['shape']} does not match {catalog.shape}."
@@ -344,7 +350,13 @@ def evaluate_split(
     loader_batch_size = inference_loader_batch_size(config, stage)
     for batch_index, batch in enumerate(loader):
         moved = {key: value.to(device) for key, value in batch.items()}
-        mask = moved["mask"]
+        model_mask = moved["mask"]
+        mask = model_mask if metric_mask is None else metric_mask(moved)
+        if mask.shape != model_mask.shape:
+            raise ValueError("metric_mask must return a [B,1,H,W] tensor matching batch mask.")
+        mask = mask.to(device=moved["raw_target"].device, dtype=moved["raw_target"].dtype)
+        if not torch.isfinite(mask).all() or not torch.all((mask == 0) | (mask == 1)):
+            raise ValueError("metric_mask must contain only finite binary values 0 and 1.")
         batch_start = batch_index * loader_batch_size
         batch_end = batch_start + moved["raw_target"].shape[0]
         batch_months = [
@@ -443,6 +455,9 @@ def evaluate_split(
         "split": split,
         "checkpoint": str(checkpoint_path),
         "samples": len(dataset),
+        "metric_mask_source": (
+            "model_region_mask" if metric_mask is None else (metric_mask_label or "caller")
+        ),
         "ensemble_members": inference.members if stage == "diffusion" else 1,
         "metrics": {
             name: accumulator.result(ensemble=stage == "diffusion")

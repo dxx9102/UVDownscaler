@@ -49,6 +49,7 @@ def predict_split(
         "rho": config.diffusion.rho,
     }
     inference = WindInference(stage, checkpoint, device, diffusion_values, config)
+    config.data.static_feature_set = inference.feature_set
     if members_override is not None:
         inference.members = members_override
     if seed_override is not None:

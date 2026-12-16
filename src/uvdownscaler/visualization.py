@@ -660,7 +660,6 @@ def visualize_deterministic(
     _plot_overall_comparison(metrics, figures_dir)
 
     device = resolve_device("cuda")
-    catalog = NetCDFCatalog(config)
     inference = WindInference(
         "deterministic",
         str(checkpoint_path),
@@ -676,6 +675,9 @@ def visualize_deterministic(
         },
         config,
     )
+    if hasattr(inference, "feature_set"):
+        config.data.static_feature_set = inference.feature_set
+    catalog = NetCDFCatalog(config)
     expected_grid = inference.payload["grid"]
     if list(catalog.shape) != expected_grid["shape"]:
         raise ValueError(
@@ -1856,7 +1858,6 @@ def visualize_diffusion(
     )
 
     device = resolve_device("cuda")
-    catalog = NetCDFCatalog(config)
     inference = WindInference(
         "diffusion",
         str(checkpoint_path),
@@ -1864,6 +1865,9 @@ def visualize_diffusion(
         settings,
         config,
     )
+    if hasattr(inference, "feature_set"):
+        config.data.static_feature_set = inference.feature_set
+    catalog = NetCDFCatalog(config)
     expected_grid = inference.payload["grid"]
     if list(catalog.shape) != expected_grid["shape"]:
         raise ValueError(
@@ -2167,7 +2171,6 @@ def visualize_comparison(
     )
 
     device = resolve_device("cuda")
-    catalog = NetCDFCatalog(config)
     inference = WindInference(
         "diffusion",
         str(checkpoint_path),
@@ -2175,6 +2178,9 @@ def visualize_comparison(
         settings,
         config,
     )
+    if hasattr(inference, "feature_set"):
+        config.data.static_feature_set = inference.feature_set
+    catalog = NetCDFCatalog(config)
     expected_grid = inference.payload["grid"]
     if list(catalog.shape) != expected_grid["shape"]:
         raise ValueError(

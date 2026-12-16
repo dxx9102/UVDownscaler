@@ -141,6 +141,8 @@ def project_config(tmp_path: Path, synthetic_root: Path) -> ProjectConfig:
         f"""
 data:
   root: ${{UVDOWNSCALER_DATA_ROOT}}
+  static_file: fj_HR.nc
+  static_feature_set: terrain-mask-v1
   batch_size: 2
   num_workers: 0
   persistent_workers: false

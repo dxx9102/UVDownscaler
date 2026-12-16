@@ -3,7 +3,8 @@ data:
   low_res_template: uv10_{year}_clipped_LRes.nc
   combined_low_res: uv10_2019_2022_clipped_LRes.nc
   high_res_template: uv10_{year}_clipped_HR.nc
-  static_file: fj_HR.nc
+  static_file: fj_HR_new.nc
+  static_feature_set: terrain-mask-coast-distance-v1
   low_res_variables: [u10, v10]
   high_res_variables: [u_10m, v_10m]
   history_hours: 2

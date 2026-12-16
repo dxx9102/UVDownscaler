@@ -6,6 +6,7 @@ import atexit
 import calendar
 import contextlib
 import gc
+import hashlib
 import json
 import logging
 import math
@@ -42,6 +43,8 @@ TIME_FEATURE_ORDER = [
     "cos_day_position",
 ]
 NORMALIZATION_VERSION = "input-lowres-v1-land-terrain-v1"
+STATIC_FEATURE_SETS = ("terrain-mask-v1", "terrain-mask-coast-distance-v1")
+COAST_DISTANCE_VARIABLE = "distance_to_coast"
 STATISTICS_SCHEMA_VERSION = 1
 
 # Static coordinates can differ from HR coordinates by a few float32 ULPs after
@@ -75,19 +78,35 @@ class TerrainStatistics:
 
 
 @dataclass(frozen=True, slots=True)
+class CoastDistanceStatistics:
+    """Sea-only statistics of log1p distance to the ocean coastline (km)."""
+
+    mean: float
+    std: float
+
+    def to_dict(self) -> dict[str, float]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
 class TrainingStatistics:
     """All normalization constants, serialized into stage-one checkpoints."""
 
     input_wind: WindStatistics
     target_wind: WindStatistics
     terrain: TerrainStatistics
+    coast_distance: CoastDistanceStatistics | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "input_wind": self.input_wind.to_dict(),
             "target_wind": self.target_wind.to_dict(),
             "terrain": self.terrain.to_dict(),
+            "coast_distance": (
+                self.coast_distance.to_dict() if self.coast_distance is not None else None
+            ),
         }
+        return result
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> TrainingStatistics:
@@ -96,6 +115,11 @@ class TrainingStatistics:
                 input_wind=WindStatistics(**value["input_wind"]),
                 target_wind=WindStatistics(**value["target_wind"]),
                 terrain=TerrainStatistics(**value["terrain"]),
+                coast_distance=(
+                    CoastDistanceStatistics(**value["coast_distance"])
+                    if value.get("coast_distance") is not None
+                    else None
+                ),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise DataValidationError(f"Invalid training statistics: {exc}") from exc
@@ -111,6 +135,8 @@ class TrainingStatistics:
             result.terrain.mean,
             result.terrain.std,
         ]
+        if result.coast_distance is not None:
+            values.extend([result.coast_distance.mean, result.coast_distance.std])
         if not all(math.isfinite(item) for item in values):
             raise DataValidationError("Training statistics must all be finite.")
         if (
@@ -120,6 +146,7 @@ class TrainingStatistics:
                 result.target_wind.u_std,
                 result.target_wind.v_std,
                 result.terrain.std,
+                result.coast_distance.std if result.coast_distance is not None else float("inf"),
             )
             <= 0
         ):
@@ -287,9 +314,10 @@ class NetCDFCatalog:
         self.high_lat, self.high_lon = self._read_grid(
             self.high_files[0], config.data.high_res_variables
         )
-        self.static_lat, self.static_lon = self._read_grid(
-            self.static_file, ("elevation", "land_sea_mask")
-        )
+        static_variables = ("elevation", "land_sea_mask")
+        if config.data.static_feature_set == "terrain-mask-coast-distance-v1":
+            static_variables += (COAST_DISTANCE_VARIABLE,)
+        self.static_lat, self.static_lon = self._read_grid(self.static_file, static_variables[:2])
         self._validate_all_files()
         self.low_time_locations = self._collect_times(self.low_files)
         self.high_time_locations = self._collect_times(self.high_files)
@@ -416,7 +444,10 @@ class NetCDFCatalog:
             self._check_grid_matches(path, self.high_lat, self.high_lon)
         try:
             with xr.open_dataset(self.static_file, engine="netcdf4") as dataset:
-                for name in ("elevation", "land_sea_mask"):
+                required_static = ["elevation", "land_sea_mask"]
+                if self.config.data.static_feature_set == "terrain-mask-coast-distance-v1":
+                    required_static.append(COAST_DISTANCE_VARIABLE)
+                for name in required_static:
                     if name not in dataset.variables:
                         raise DataValidationError(
                             f"{self.static_file} is missing static variable {name}."
@@ -427,7 +458,7 @@ class NetCDFCatalog:
                             f"{self.static_file}:{name} shape {field.shape} does not match {expected_high}."
                         )
                     values = np.asarray(field.load().values)
-                    if not np.all(np.isfinite(values)):
+                    if name != COAST_DISTANCE_VARIABLE and not np.all(np.isfinite(values)):
                         raise MissingDataError(
                             f"{self.static_file}:{name} contains non-finite values."
                         )
@@ -436,6 +467,13 @@ class NetCDFCatalog:
                     raise DataValidationError(
                         "land_sea_mask must contain only binary values 0 and 1."
                     )
+                if COAST_DISTANCE_VARIABLE in required_static:
+                    distance = np.asarray(dataset[COAST_DISTANCE_VARIABLE].values)
+                    sea = mask_values == 0
+                    if not np.all(np.isfinite(distance[sea])) or np.any(distance[sea] < 0):
+                        raise DataValidationError(
+                            "distance_to_coast must be finite and non-negative over sea cells."
+                        )
                 _static_coordinate_indices(
                     self.static_lat,
                     self.high_lat,
@@ -719,7 +757,13 @@ class NetCDFCatalog:
 
     def load_sample_arrays(
         self, timestamp: np.datetime64, files: _WorkerFiles
-    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+    ) -> tuple[
+        NDArray[np.float32],
+        NDArray[np.float32],
+        NDArray[np.float32],
+        NDArray[np.float32],
+        NDArray[np.float32] | None,
+    ]:
         """Load one sample and return low history, target, elevation, and mask.
 
         Shapes are (T, variable, lat, lon), (variable, lat, lon), (lat, lon), (lat, lon).
@@ -762,11 +806,24 @@ class NetCDFCatalog:
         )
         elevation = self._load_static_field(files, "elevation")
         mask = self._load_static_field(files, "land_sea_mask")
+        distance = (
+            self._load_static_field(files, COAST_DISTANCE_VARIABLE, allow_land_nan=True)
+            if self.config.data.static_feature_set == "terrain-mask-coast-distance-v1"
+            else None
+        )
+        if distance is not None:
+            sea = mask <= 0.5
+            if not np.all(np.isfinite(distance[sea])) or np.any(distance[sea] < 0):
+                raise DataValidationError(
+                    "distance_to_coast must be finite and non-negative over sea cells."
+                )
         if not np.all(np.isin(mask, (0.0, 1.0))):
             raise DataValidationError("land_sea_mask must contain only binary values 0 and 1.")
-        return np.stack(history, axis=0), target, elevation, mask
+        return np.stack(history, axis=0), target, elevation, mask, distance
 
-    def _load_static_field(self, files: _WorkerFiles, variable: str) -> NDArray[np.float32]:
+    def _load_static_field(
+        self, files: _WorkerFiles, variable: str, *, allow_land_nan: bool = False
+    ) -> NDArray[np.float32]:
         dataset = files.get(self.static_file)
         cache_key = (self.static_file, variable)
         cached = files.static_fields.get(cache_key)
@@ -776,7 +833,7 @@ class NetCDFCatalog:
                     f"Aligned static field {variable} has shape {cached.shape}, "
                     f"expected {self.shape}."
                 )
-            if not np.all(np.isfinite(cached)):
+            if not allow_land_nan and not np.all(np.isfinite(cached)):
                 raise MissingDataError(f"{self.static_file}:{variable} contains non-finite values.")
             return cached
         lat_indices = _static_coordinate_indices(
@@ -803,7 +860,7 @@ class NetCDFCatalog:
             raise DataValidationError(
                 f"Aligned static field {variable} has shape {values.shape}, expected {self.shape}."
             )
-        if not np.all(np.isfinite(values)):
+        if not allow_land_nan and not np.all(np.isfinite(values)):
             raise MissingDataError(f"{self.static_file}:{variable} contains non-finite values.")
         files.static_fields[cache_key] = values
         return values
@@ -912,17 +969,35 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         target_time = self.times[index]
-        history, target, elevation, mask = self.catalog.load_sample_arrays(
+        history, target, elevation, mask, distance = self.catalog.load_sample_arrays(
             target_time, self._worker_files()
         )
         log_elevation = np.sign(elevation) * np.log1p(np.abs(elevation))
         land = mask > 0.5
+        if distance is not None:
+            log_distance = np.where(
+                np.isfinite(distance), np.log1p(np.maximum(distance, 0.0) / 1000.0), 0.0
+            )
+        else:
+            log_distance = None
+        if log_distance is None:
+            distance_for_model = np.zeros_like(mask, dtype=np.float32)
         if self.statistics is None:
             wind_for_model = history.transpose(0, 1, 2, 3).copy()
             terrain_for_model = np.where(land, log_elevation, 0.0)
+            distance_for_model = (
+                np.where(~land, log_distance, 0.0) if log_distance is not None else None
+            )
             target_for_model = target
             baseline_for_model = history[-1].copy()
         else:
+            if (
+                self.catalog.config.data.static_feature_set == "terrain-mask-coast-distance-v1"
+                and self.statistics.coast_distance is None
+            ):
+                raise DataValidationError(
+                    "Coast-distance statistics are required for the configured static feature set."
+                )
             input_means = np.array(
                 [self.statistics.input_wind.u_mean, self.statistics.input_wind.v_mean],
                 dtype=np.float32,
@@ -947,8 +1022,21 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
                 (log_elevation - self.statistics.terrain.mean) / self.statistics.terrain.std,
                 0.0,
             )
+            distance_for_model = (
+                np.where(
+                    ~land,
+                    (log_distance - self.statistics.coast_distance.mean)
+                    / self.statistics.coast_distance.std,
+                    0.0,
+                )
+                if log_distance is not None and self.statistics.coast_distance is not None
+                else None
+            )
 
-        return {
+        if distance_for_model is None:
+            distance_for_model = np.zeros_like(mask, dtype=np.float32)
+
+        result: dict[str, torch.Tensor] = {
             "wind": torch.from_numpy(np.ascontiguousarray(wind_for_model, dtype=np.float32)),
             "terrain": torch.from_numpy(
                 np.ascontiguousarray(terrain_for_model[None, :, :], dtype=np.float32)
@@ -964,6 +1052,11 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
             ),
             "time_features": torch.from_numpy(periodic_time_features(target_time)),
         }
+        if self.catalog.config.data.static_feature_set == "terrain-mask-coast-distance-v1":
+            result["distance"] = torch.from_numpy(
+                np.ascontiguousarray(distance_for_model[None, :, :], dtype=np.float32)
+            )
+        return result
 
     def __repr__(self) -> str:
         return f"UVDownscalerDataset(split={self.split!r}, samples={len(self)}, shape={self.catalog.shape})"
@@ -1097,6 +1190,11 @@ def compute_training_statistics(catalog: NetCDFCatalog) -> TrainingStatistics:
     with xr.open_dataset(catalog.static_file, engine="netcdf4") as dataset:
         elevation = np.asarray(dataset["elevation"].load().values, dtype=np.float64)
         static_mask = np.asarray(dataset["land_sea_mask"].load().values, dtype=np.float64)
+        distance = (
+            np.asarray(dataset[COAST_DISTANCE_VARIABLE].load().values, dtype=np.float64)
+            if config.data.static_feature_set == "terrain-mask-coast-distance-v1"
+            else None
+        )
     if not np.all(np.isfinite(elevation)):
         raise MissingDataError(
             "Elevation contains non-finite values; terrain statistics are invalid."
@@ -1109,6 +1207,8 @@ def compute_training_statistics(catalog: NetCDFCatalog) -> TrainingStatistics:
     )
     elevation = elevation[np.ix_(lat_indices, lon_indices)]
     static_mask = static_mask[np.ix_(lat_indices, lon_indices)]
+    if distance is not None:
+        distance = distance[np.ix_(lat_indices, lon_indices)]
     transformed = np.sign(elevation) * np.log1p(np.abs(elevation))
     land_values = transformed[static_mask > 0.5]
     if land_values.size == 0:
@@ -1117,10 +1217,28 @@ def compute_training_statistics(catalog: NetCDFCatalog) -> TrainingStatistics:
     terrain_std = math.sqrt(max(terrain_m2 / land_values.size, 0.0))
     if terrain_std <= np.finfo(np.float32).eps:
         raise DataValidationError("Transformed terrain standard deviation is numerically zero.")
+    coast_stats = None
+    if distance is not None:
+        sea_values = distance[static_mask <= 0.5]
+        if sea_values.size == 0:
+            raise DataValidationError("No sea cells are available for coast-distance statistics.")
+        if not np.all(np.isfinite(sea_values)) or np.any(sea_values < 0):
+            raise DataValidationError(
+                "Distance to coast must be finite and non-negative over sea cells."
+            )
+        transformed_distance = np.log1p(sea_values / 1000.0)
+        _, distance_mean, distance_m2 = _merge_moments(0, 0.0, 0.0, transformed_distance)
+        distance_std = math.sqrt(max(distance_m2 / transformed_distance.size, 0.0))
+        if distance_std <= np.finfo(np.float32).eps:
+            raise DataValidationError(
+                "Transformed coast-distance standard deviation is numerically zero."
+            )
+        coast_stats = CoastDistanceStatistics(distance_mean, distance_std)
     return TrainingStatistics(
         input_wind=WindStatistics(input_mean_u, input_std_u, input_mean_v, input_std_v),
         target_wind=WindStatistics(target_mean_u, target_std_u, target_mean_v, target_std_v),
         terrain=TerrainStatistics(terrain_mean, terrain_std),
+        coast_distance=coast_stats,
     )
 
 
@@ -1143,6 +1261,7 @@ def statistics_provenance(catalog: NetCDFCatalog) -> dict[str, Any]:
     paths = [*sorted(low_paths), *sorted(high_paths), catalog.static_file]
     return {
         "normalization_version": NORMALIZATION_VERSION,
+        "static_feature_set": catalog.config.data.static_feature_set,
         "train_years": list(catalog.config.split.train_years),
         "low_res_variables": list(catalog.config.data.low_res_variables),
         "high_res_variables": list(catalog.config.data.high_res_variables),
@@ -1258,13 +1377,79 @@ def data_contract(config: ProjectConfig) -> dict[str, Any]:
         "low_res_variables": list(config.data.low_res_variables),
         "high_res_variables": list(config.data.high_res_variables),
         "history_hours": config.data.history_hours,
-        "model_channels": CHANNEL_ORDER,
+        "model_channels": model_channel_order(config),
+        "static_feature_set": config.data.static_feature_set,
+        "static_variables": [
+            "elevation",
+            "land_sea_mask",
+            *(
+                [COAST_DISTANCE_VARIABLE]
+                if config.data.static_feature_set == "terrain-mask-coast-distance-v1"
+                else []
+            ),
+        ],
         "grid_convention": GRID_CONVENTION,
         "time_feature_version": TIME_FEATURE_VERSION,
         "time_feature_order": list(TIME_FEATURE_ORDER),
         "normalization_version": NORMALIZATION_VERSION,
         "terrain_normalization": "land_only_signed_log1p_sea_zero",
+        "coast_distance_normalization": (
+            "sea_only_log1p_km_zscore_land_zero"
+            if config.data.static_feature_set == "terrain-mask-coast-distance-v1"
+            else None
+        ),
+        "static_fingerprint": static_file_fingerprint(config),
     }
+
+
+def static_file_fingerprint(config: ProjectConfig, feature_set: str | None = None) -> str:
+    """Hash coordinates and selected static arrays without path or NetCDF metadata."""
+
+    path = Path(config.data.root).expanduser().resolve() / config.data.static_file
+    digest = hashlib.sha256()
+    try:
+        with xr.open_dataset(path, engine="netcdf4") as dataset:
+            names = ["elevation", "land_sea_mask"]
+            selected_feature_set = feature_set or config.data.static_feature_set
+            if selected_feature_set == "terrain-mask-coast-distance-v1":
+                names.append(COAST_DISTANCE_VARIABLE)
+            for name in ("lat", "lon", *names):
+                if name in dataset.coords:
+                    values = np.asarray(dataset[name].load().values)
+                else:
+                    values = np.asarray(dataset[name].load().values)
+                canonical = np.asarray(values, dtype="<f8")
+                digest.update(name.encode("utf-8"))
+                digest.update(np.asarray(canonical.shape, dtype="<i8").tobytes())
+                digest.update(canonical.tobytes(order="C"))
+    except Exception as exc:
+        raise DataValidationError(f"Cannot fingerprint static file {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def static_feature_names(feature_set: str) -> tuple[str, ...]:
+    """Return required dataset keys in the exact static channel order."""
+
+    if feature_set == "terrain-mask-v1":
+        return ("terrain", "mask")
+    if feature_set == "terrain-mask-coast-distance-v1":
+        return ("terrain", "mask", "distance")
+    raise DataValidationError(f"Unknown static feature set: {feature_set!r}.")
+
+
+def validate_feature_batch(batch: dict[str, torch.Tensor], feature_set: str) -> None:
+    """Validate all required static tensors before constructing model conditions."""
+
+    required = static_feature_names(feature_set)
+    missing = [name for name in required if name not in batch]
+    if missing:
+        raise DataValidationError(
+            f"Batch is missing required static feature channels for {feature_set}: {missing}."
+        )
+    for name in required:
+        value = batch[name]
+        if value.ndim != 4 or value.shape[1] != 1:
+            raise DataValidationError(f"Batch static feature {name!r} must be [B,1,H,W].")
 
 
 CHANNEL_ORDER = [
@@ -1277,3 +1462,12 @@ CHANNEL_ORDER = [
     "terrain_land_signed_log1p_normalized_sea_zero",
     "land_sea_mask",
 ]
+
+
+def model_channel_order(config: ProjectConfig) -> list[str]:
+    """Return the exact model input channel order for a configured feature set."""
+
+    channels = list(CHANNEL_ORDER)
+    if config.data.static_feature_set == "terrain-mask-coast-distance-v1":
+        channels.append("coast_distance_sea_log1p_km_normalized_land_zero")
+    return channels

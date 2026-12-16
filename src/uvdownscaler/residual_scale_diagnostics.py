@@ -440,6 +440,8 @@ def analyze_residual_scale_decomposition(
         },
         config,
     )
+    if hasattr(inference, "feature_set"):
+        config.data.static_feature_set = inference.feature_set
     catalog = NetCDFCatalog(config)
     expected_grid = inference.payload["grid"]
     if list(catalog.shape) != expected_grid["shape"]:

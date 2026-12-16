@@ -653,7 +653,9 @@ def test_diffusion_land_sea_heads_gate_and_receive_region_gradients() -> None:
     with torch.no_grad():
         output_layer.weight.zero_()
         output_layer.bias.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]))
-    output = model(noisy, torch.ones(1), condition, times)
+    region_mask = torch.ones(1, 1, 5, 7)
+    region_mask[:, :, :, :3] = 0.0
+    output = model(noisy, torch.ones(1), condition, times, region_mask)
     assert output.shape == noisy.shape
     c_skip = 1.5**2 / (1.0 + 1.5**2)
     c_out = 1.5 / (1.0 + 1.5**2) ** 0.5
@@ -680,6 +682,7 @@ def test_diffusion_land_sea_heun_member_chunk_stability() -> None:
     model = EDMPrecond(sigma_data=1.0, base_channels=4, depth=1, head_mode="land_sea")
     condition = torch.randn(2, 10, 5, 7)
     time_features = torch.randn(2, 4)
+    region_mask = torch.randint(0, 2, (2, 1, 5, 7), dtype=torch.float32)
     first = sample_heun(
         model,
         condition,
@@ -690,6 +693,7 @@ def test_diffusion_land_sea_heun_member_chunk_stability() -> None:
         rho=7.0,
         seed=123,
         time_features=time_features,
+        region_mask=region_mask,
     )
     chunked = sample_heun(
         model,
@@ -702,6 +706,7 @@ def test_diffusion_land_sea_heun_member_chunk_stability() -> None:
         seed=123,
         time_features=time_features,
         member_chunk_size=2,
+        region_mask=region_mask,
     )
     torch.testing.assert_close(first, chunked)
 

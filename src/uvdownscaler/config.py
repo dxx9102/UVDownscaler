@@ -27,7 +27,8 @@ class DataConfig:
     low_res_template: str = "uv10_{year}_clipped_LRes.nc"
     combined_low_res: str = "uv10_2019_2022_clipped_LRes.nc"
     high_res_template: str = "uv10_{year}_clipped_HR.nc"
-    static_file: str = "fj_HR.nc"
+    static_file: str = "fj_HR_new.nc"
+    static_feature_set: str = "terrain-mask-coast-distance-v1"
     low_res_variables: tuple[str, str] = ("u10", "v10")
     high_res_variables: tuple[str, str] = ("u_10m", "v_10m")
     history_hours: int = 2
@@ -297,6 +298,13 @@ def validate_config(config: ProjectConfig) -> None:
         value = getattr(config.training, name)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ConfigurationError(f"training.{name} must be a positive integer.")
+    if config.data.static_feature_set not in {
+        "terrain-mask-v1",
+        "terrain-mask-coast-distance-v1",
+    }:
+        raise ConfigurationError(
+            "data.static_feature_set must be 'terrain-mask-v1' or 'terrain-mask-coast-distance-v1'."
+        )
     for stage_name in ("deterministic", "diffusion"):
         weight_decay = getattr(config, stage_name).weight_decay
         if (

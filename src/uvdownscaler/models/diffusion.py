@@ -8,8 +8,6 @@ from torch import Tensor, nn
 from uvdownscaler.models.deterministic import SharedUNetBackbone
 
 DIFFUSION_HEAD_MODES = ("shared", "land_sea")
-# Production condition order is six wind channels followed by terrain, then mask.
-LAND_SEA_MASK_CHANNEL = 7
 
 
 def edm_schedule(
@@ -53,8 +51,6 @@ class EDMPrecond(nn.Module):
             raise ValueError("sigma_data must be positive.")
         if head_mode not in DIFFUSION_HEAD_MODES:
             raise ValueError("head_mode must be 'shared' or 'land_sea'.")
-        if head_mode == "land_sea" and condition_channels != 10:
-            raise ValueError("land_sea head_mode requires the production 10-channel condition.")
         self.sigma_data = float(sigma_data)
         self.condition_channels = condition_channels
         self.base_channels = base_channels
@@ -72,7 +68,12 @@ class EDMPrecond(nn.Module):
         )
 
     def forward(
-        self, noisy: Tensor, sigma: Tensor, condition: Tensor, time_features: Tensor
+        self,
+        noisy: Tensor,
+        sigma: Tensor,
+        condition: Tensor,
+        time_features: Tensor,
+        region_mask: Tensor | None = None,
     ) -> Tensor:
         """Predict the denoised normalized residual for each batch item."""
 
@@ -91,7 +92,16 @@ class EDMPrecond(nn.Module):
         network_input = torch.cat((c_in * noisy, condition, sigma_map), dim=1)
         network_output = self.net(network_input, time_features)
         if self.head_mode == "land_sea":
-            mask = condition[:, LAND_SEA_MASK_CHANNEL : LAND_SEA_MASK_CHANNEL + 1]
+            if region_mask is None:
+                raise ValueError("region_mask is required for land_sea diffusion heads.")
+            if (
+                region_mask.ndim != 4
+                or region_mask.shape[1] != 1
+                or region_mask.shape[0] != noisy.shape[0]
+                or region_mask.shape[-2:] != noisy.shape[-2:]
+            ):
+                raise ValueError("region_mask must be [B,1,H,W] matching noisy residuals.")
+            mask = region_mask
             is_land = mask > 0.5
             network_output = torch.where(
                 is_land,
@@ -120,12 +130,13 @@ def edm_training_loss(
     condition: Tensor,
     time_features: Tensor,
     validity: Tensor,
+    region_mask: Tensor | None = None,
 ) -> Tensor:
     """Masked EDM denoising loss with both wind components weighted equally."""
 
     sigma_view = sigma.reshape(-1, 1, 1, 1)
     noisy = residual_target + torch.randn_like(residual_target) * sigma_view
-    denoised = denoiser(noisy, sigma, condition, time_features)
+    denoised = denoiser(noisy, sigma, condition, time_features, region_mask)
     weights = (sigma_view**2 + denoiser.sigma_data**2) / (sigma_view * denoiser.sigma_data) ** 2
     expanded_validity = validity.expand_as(residual_target)
     numerator = (weights * (denoised - residual_target) ** 2 * expanded_validity).sum()
@@ -146,6 +157,7 @@ def sample_heun(
     seed: int,
     time_features: Tensor,
     member_chunk_size: int | None = None,
+    region_mask: Tensor | None = None,
 ) -> Tensor:
     """Generate reproducible members with the second-order Heun sampler.
 
@@ -189,14 +201,21 @@ def sample_heun(
             sigma = sigmas[index]
             sigma_next = sigmas[index + 1]
             sigma_batch = sigma.expand(samples.shape[0])
-            denoised = denoiser(samples, sigma_batch, repeated_condition, repeated_time_features)
+            repeated_mask = (
+                region_mask.repeat(chunk_members, 1, 1, 1) if region_mask is not None else None
+            )
+            denoised = denoiser(
+                samples, sigma_batch, repeated_condition, repeated_time_features, repeated_mask
+            )
             derivative = (samples - denoised) / sigma
             euler = samples + (sigma_next - sigma) * derivative
             if sigma_next == 0:
                 samples = denoised
                 continue
             next_batch = sigma_next.expand(samples.shape[0])
-            denoised_next = denoiser(euler, next_batch, repeated_condition, repeated_time_features)
+            denoised_next = denoiser(
+                euler, next_batch, repeated_condition, repeated_time_features, repeated_mask
+            )
             next_derivative = (euler - denoised_next) / sigma_next
             samples = samples + (sigma_next - sigma) * 0.5 * (derivative + next_derivative)
         member_outputs.append(samples.reshape(chunk_members, batch, *samples.shape[1:]))

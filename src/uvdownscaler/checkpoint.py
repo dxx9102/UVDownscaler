@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +24,17 @@ from uvdownscaler.portable_paths import artifact_path
 
 BUNDLE_SCHEMA_VERSION = 3
 Stage = Literal["deterministic", "diffusion"]
+_OLD_MODEL_CHANNELS = [
+    "u_t-2",
+    "v_t-2",
+    "u_t-1",
+    "v_t-1",
+    "u_t",
+    "v_t",
+    "terrain_land_signed_log1p_normalized_sea_zero",
+    "land_sea_mask",
+]
+_NEW_MODEL_CHANNELS = [*_OLD_MODEL_CHANNELS, "coast_distance_sea_log1p_km_normalized_land_zero"]
 
 
 def save_checkpoint_bundle(
@@ -67,9 +79,31 @@ def save_checkpoint_bundle(
             architecture_model, "time_embedding_dim", config.model.time_embedding_dim
         ),
         "deterministic_head_mode": config.model.deterministic_head_mode,
+        "input_channels": 9
+        if config.data.static_feature_set == "terrain-mask-coast-distance-v1"
+        else 8,
     }
     if stage == "deterministic" and isinstance(model, DeterministicUNet):
         model_config["deterministic_head_mode"] = model.deterministic_head_mode
+    expected_input_channels = (
+        9 if config.data.static_feature_set == "terrain-mask-coast-distance-v1" else 8
+    )
+    actual_input_channels = getattr(architecture_model, "input_channels", expected_input_channels)
+    if (
+        actual_input_channels != expected_input_channels
+        or model_config["input_channels"] != actual_input_channels
+    ):
+        raise CheckpointCompatibilityError(
+            "Model input_channels do not match the configured static-feature contract."
+        )
+    if (
+        stage == "diffusion"
+        and isinstance(deterministic_model, DeterministicUNet)
+        and deterministic_model.input_channels != expected_input_channels
+    ):
+        raise CheckpointCompatibilityError(
+            "Frozen deterministic model input_channels do not match static-feature contract."
+        )
     payload: dict[str, Any] = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "stage": stage,
@@ -100,6 +134,7 @@ def save_checkpoint_bundle(
             "dropout": deterministic_model.dropout,
             "time_embedding_dim": deterministic_model.time_embedding_dim,
             "deterministic_head_mode": deterministic_model.deterministic_head_mode,
+            "input_channels": deterministic_model.input_channels,
         }
     torch.save(payload, destination)
     return destination
@@ -175,6 +210,12 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
         )
     model_config_values = dict(payload["model_config"])
     model_config_values.setdefault("deterministic_head_mode", "residual")
+    raw_input_channels = model_config_values.pop(
+        "input_channels", len(payload["data_contract"].get("model_channels", []))
+    )
+    if isinstance(raw_input_channels, bool) or not isinstance(raw_input_channels, int):
+        raise CheckpointCompatibilityError("Checkpoint input_channels must be an integer.")
+    input_channels = raw_input_channels
     try:
         model_config = ModelConfig(**model_config_values)
     except TypeError as exc:
@@ -183,24 +224,52 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
         ) from exc
     contract = payload["data_contract"]
     _validate_time_contract(contract, Path("<payload>"))
-    expected_channels = [
-        "u_t-2",
-        "v_t-2",
-        "u_t-1",
-        "v_t-1",
-        "u_t",
-        "v_t",
-        "terrain_land_signed_log1p_normalized_sea_zero",
-        "land_sea_mask",
-    ]
-    if contract.get("model_channels") != expected_channels:
+    expected_channels = contract.get("model_channels")
+    if expected_channels == _OLD_MODEL_CHANNELS:
+        feature_set = "terrain-mask-v1"
+    elif expected_channels == _NEW_MODEL_CHANNELS:
+        feature_set = "terrain-mask-coast-distance-v1"
+    else:
         raise CheckpointCompatibilityError("Checkpoint input channel order is incompatible.")
+    if contract.get("static_feature_set", feature_set) != feature_set:
+        raise CheckpointCompatibilityError(
+            "Checkpoint static feature-set contract is inconsistent."
+        )
+    expected_static_variables = ["elevation", "land_sea_mask"] + (
+        ["distance_to_coast"] if feature_set == "terrain-mask-coast-distance-v1" else []
+    )
+    if contract.get("static_variables", expected_static_variables) != expected_static_variables:
+        raise CheckpointCompatibilityError("Checkpoint static variable contract is incompatible.")
+    if feature_set == "terrain-mask-coast-distance-v1":
+        fingerprint = contract.get("static_fingerprint")
+        if not isinstance(fingerprint, str) or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+            raise CheckpointCompatibilityError(
+                "New static-feature checkpoints must include a SHA-256 static_fingerprint."
+            )
+        if contract.get("coast_distance_normalization") != "sea_only_log1p_km_zscore_land_zero":
+            raise CheckpointCompatibilityError(
+                "Checkpoint coast-distance normalization contract is incompatible."
+            )
+        training_statistics = payload.get("training_statistics")
+        if not isinstance(training_statistics, dict) or not isinstance(
+            training_statistics.get("coast_distance"), dict
+        ):
+            raise CheckpointCompatibilityError(
+                "New static-feature checkpoints must include coast-distance statistics."
+            )
+    expected_input_channels = len(expected_channels)
+    if input_channels != expected_input_channels:
+        raise CheckpointCompatibilityError(
+            "Checkpoint input_channels does not match its data contract."
+        )
     if contract.get("history_hours") != 2:
         raise CheckpointCompatibilityError(
             "Checkpoint was trained with an incompatible time history."
         )
     if expected_stage == "deterministic":
-        model: torch.nn.Module = DeterministicUNet(**model_config_values)
+        model: torch.nn.Module = DeterministicUNet(
+            **model_config_values, input_channels=input_channels
+        )
     else:
         head_mode = payload.get("diffusion_head_mode", "shared")
         if not isinstance(head_mode, str) or head_mode not in ("shared", "land_sea"):
@@ -214,7 +283,7 @@ def build_model_from_payload(payload: dict[str, Any], expected_stage: Stage) -> 
             )
         model = EDMPrecond(
             sigma_data=float(residual["sigma_data"]),
-            condition_channels=10,
+            condition_channels=expected_input_channels + 2,
             base_channels=model_config.base_channels,
             depth=model_config.depth,
             dropout=model_config.dropout,

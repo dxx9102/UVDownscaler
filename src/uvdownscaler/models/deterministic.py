@@ -186,6 +186,7 @@ class DeterministicUNet(nn.Module):
         dropout: float = 0.0,
         time_embedding_dim: int = 8,
         deterministic_head_mode: str = "residual",
+        input_channels: int = 8,
     ) -> None:
         super().__init__()
         if deterministic_head_mode not in {"residual", "scale_residual", "sea_scale_residual"}:
@@ -193,6 +194,9 @@ class DeterministicUNet(nn.Module):
                 "deterministic_head_mode must be 'residual', 'scale_residual', or "
                 "'sea_scale_residual'."
             )
+        if input_channels < 8:
+            raise ValueError("input_channels must include six wind and two static channels.")
+        self.input_channels = input_channels
         self.deterministic_head_mode = deterministic_head_mode
         self.base_channels = base_channels
         self.depth = depth
@@ -241,14 +245,30 @@ class DeterministicUNet(nn.Module):
         return result
 
 
-def build_deterministic_input(wind: Tensor, terrain: Tensor, mask: Tensor) -> Tensor:
-    """Flatten three wind times and append normalized terrain and binary mask."""
+def build_deterministic_input(
+    wind: Tensor,
+    terrain: Tensor,
+    mask: Tensor,
+    distance: Tensor | None = None,
+    *,
+    feature_set: str = "terrain-mask-v1",
+) -> Tensor:
+    """Flatten three wind times and append normalized static feature channels."""
 
     if wind.ndim != 5 or wind.shape[1:3] != (3, 2):
         raise ValueError(f"wind must be [B,3,2,H,W], found {tuple(wind.shape)}.")
     if terrain.ndim != 4 or terrain.shape[1] != 1 or mask.ndim != 4 or mask.shape[1] != 1:
         raise ValueError("terrain and mask must both be [B,1,H,W].")
-    return torch.cat((wind.flatten(1, 2), terrain, mask), dim=1)
+    channels = [wind.flatten(1, 2), terrain, mask]
+    if feature_set == "terrain-mask-coast-distance-v1":
+        if distance is None:
+            raise ValueError("distance is required for terrain-mask-coast-distance-v1.")
+        if distance.ndim != 4 or distance.shape[1] != 1 or distance.shape[0] != wind.shape[0]:
+            raise ValueError("distance must be [B,1,H,W] matching terrain and mask.")
+        channels.append(distance)
+    elif feature_set != "terrain-mask-v1":
+        raise ValueError(f"Unknown static feature set: {feature_set!r}.")
+    return torch.cat(channels, dim=1)
 
 
 def compose_deterministic(

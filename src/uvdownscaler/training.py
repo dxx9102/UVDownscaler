@@ -21,9 +21,11 @@ from uvdownscaler.data import (
     ResidualStatistics,
     TrainingStatistics,
     UVDownscalerDataset,
+    data_contract,
     load_statistics,
     make_dataloader,
     statistics_provenance,
+    validate_feature_batch,
 )
 from uvdownscaler.errors import ConfigurationError, DataValidationError
 from uvdownscaler.models.deterministic import (
@@ -147,6 +149,9 @@ class DeterministicLightningModule(L.LightningModule):
             dropout=config.model.dropout,
             time_embedding_dim=config.model.time_embedding_dim,
             deterministic_head_mode=config.model.deterministic_head_mode,
+            input_channels=9
+            if config.data.static_feature_set == "terrain-mask-coast-distance-v1"
+            else 8,
         )
         self._validation_squared_error = 0.0
         self._validation_element_count = 0
@@ -157,8 +162,32 @@ class DeterministicLightningModule(L.LightningModule):
         self._validation_sea_high_wind_cell_count = 0.0
         self.save_hyperparameters(ignore=["statistics"])
 
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        contract = data_contract(self.config)
+        checkpoint["static_feature_set"] = self.config.data.static_feature_set
+        checkpoint["model_channels"] = contract["model_channels"]
+        checkpoint["static_fingerprint"] = contract["static_fingerprint"]
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        expected = data_contract(self.config)
+        fields = ("static_feature_set", "model_channels", "static_fingerprint")
+        if all(field not in checkpoint for field in fields):
+            if self.config.data.static_feature_set == "terrain-mask-v1":
+                return
+            raise ConfigurationError("Checkpoint lacks static-feature contract for new features.")
+        for field in fields:
+            if checkpoint.get(field) != expected[field]:
+                raise ConfigurationError(f"Lightning checkpoint {field} is incompatible.")
+
     def _model_input(self, batch: dict[str, Tensor]) -> Tensor:
-        return build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
+        validate_feature_batch(batch, self.config.data.static_feature_set)
+        return build_deterministic_input(
+            batch["wind"],
+            batch["terrain"],
+            batch["mask"],
+            batch.get("distance"),
+            feature_set=self.config.data.static_feature_set,
+        )
 
     def _deterministic_loss_breakdown(
         self,
@@ -472,10 +501,18 @@ def deterministic_physical_prediction(
     deterministic: DeterministicUNet,
     batch: dict[str, Tensor],
     statistics: TrainingStatistics,
+    *,
+    feature_set: str = "terrain-mask-v1",
 ) -> tuple[Tensor, Tensor]:
     """Return physical deterministic prediction and its normalized combined residual."""
 
-    model_input = build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
+    model_input = build_deterministic_input(
+        batch["wind"],
+        batch["terrain"],
+        batch["mask"],
+        batch.get("distance"),
+        feature_set=feature_set,
+    )
     residual = deterministic(model_input, batch["time_features"])
     prediction_normalized = compose_deterministic(
         batch["baseline"],
@@ -492,6 +529,7 @@ def _compute_residual_statistics_with_count(
     dataloader: DataLoader[dict[str, Tensor]],
     statistics: TrainingStatistics,
     device: torch.device,
+    feature_set: str = "terrain-mask-v1",
 ) -> tuple[ResidualStatistics, int]:
     """Compute truth-minus-prediction centering and EDM scale over train targets."""
 
@@ -501,7 +539,9 @@ def _compute_residual_statistics_with_count(
     count = 0
     for batch in dataloader:
         moved = {key: value.to(device, non_blocking=True) for key, value in batch.items()}
-        prediction, _ = deterministic_physical_prediction(deterministic, moved, statistics)
+        prediction, _ = deterministic_physical_prediction(
+            deterministic, moved, statistics, feature_set=feature_set
+        )
         residual = moved["raw_target"] - prediction
         sum_residual += residual.double().sum(dim=(0, 2, 3))
         sum_square += residual.double().square().sum(dim=(0, 2, 3))
@@ -550,7 +590,9 @@ class DiffusionLightningModule(L.LightningModule):
         self.residual_statistics_identity = residual_statistics_identity
         self.denoiser = EDMPrecond(
             sigma_data=residual_statistics.sigma_data,
-            condition_channels=10,
+            condition_channels=(
+                11 if config.data.static_feature_set == "terrain-mask-coast-distance-v1" else 10
+            ),
             base_channels=config.model.base_channels,
             depth=config.model.depth,
             dropout=config.model.dropout,
@@ -567,8 +609,23 @@ class DiffusionLightningModule(L.LightningModule):
         checkpoint["residual_statistics_identity"] = self.residual_statistics_identity
         checkpoint["residual_statistics"] = self.residual_statistics.to_dict()
         checkpoint["diffusion_head_mode"] = self.denoiser.head_mode
+        contract = data_contract(self.config)
+        checkpoint["static_feature_set"] = self.config.data.static_feature_set
+        checkpoint["model_channels"] = contract["model_channels"]
+        checkpoint["static_fingerprint"] = contract["static_fingerprint"]
 
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        contract = data_contract(self.config)
+        fields = ("static_feature_set", "model_channels", "static_fingerprint")
+        if all(field not in checkpoint for field in fields):
+            if self.config.data.static_feature_set != "terrain-mask-v1":
+                raise ConfigurationError(
+                    "Checkpoint lacks static-feature contract for new features."
+                )
+        else:
+            for field in fields:
+                if checkpoint.get(field) != contract[field]:
+                    raise ConfigurationError(f"Lightning checkpoint {field} is incompatible.")
         checkpoint_head_mode = checkpoint.get("diffusion_head_mode", "shared")
         if not isinstance(checkpoint_head_mode, str) or checkpoint_head_mode not in (
             "shared",
@@ -598,12 +655,21 @@ class DiffusionLightningModule(L.LightningModule):
         return self
 
     def diffusion_batch(self, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor, Tensor]:
-        """Build centered residuals and ten-channel conditions."""
+        """Build centered residuals and contract-defined diffusion conditions."""
 
         prediction, deterministic_residual = deterministic_physical_prediction(
-            self.deterministic, batch, self.statistics
+            self.deterministic,
+            batch,
+            self.statistics,
+            feature_set=self.config.data.static_feature_set,
         )
-        base_condition = build_deterministic_input(batch["wind"], batch["terrain"], batch["mask"])
+        base_condition = build_deterministic_input(
+            batch["wind"],
+            batch["terrain"],
+            batch["mask"],
+            batch.get("distance"),
+            feature_set=self.config.data.static_feature_set,
+        )
         condition = torch.cat((base_condition, deterministic_residual), dim=1)
         centered_target = batch["raw_target"] - prediction
         centered_target = centered_target - centered_target.new_tensor(
@@ -627,12 +693,15 @@ class DiffusionLightningModule(L.LightningModule):
             condition,
             batch["time_features"],
             validity,
+            batch["mask"],
         )
         gradient_weight = self.config.diffusion.gradient_loss_weight
         if gradient_weight > 0:
             sigma_view = sigmas.view(-1, 1, 1, 1)
             noisy = target + torch.randn_like(target) * sigma_view
-            prediction = self.denoiser(noisy, sigmas, condition, batch["time_features"])
+            prediction = self.denoiser(
+                noisy, sigmas, condition, batch["time_features"], batch["mask"]
+            )
             gradient_loss = (
                 (prediction[..., :, 1:] - prediction[..., :, :-1])
                 - (target[..., :, 1:] - target[..., :, :-1])
@@ -828,7 +897,11 @@ def _prepare_residual_statistics_for_catalog(
             generator=torch.Generator().manual_seed(config.training.seed),
         )
         return _compute_residual_statistics_with_count(
-            deterministic, residual_loader, statistics, residual_device
+            deterministic,
+            residual_loader,
+            statistics,
+            residual_device,
+            config.data.static_feature_set,
         )
 
     result, sample_count, reused = load_or_compute_residual_statistics(

@@ -9,7 +9,7 @@ from uvdownscaler.cli import main
 def test_inspect_data_cli_smoke(tmp_path: Path, synthetic_root: Path, capsys) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(
-        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\nsplit:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\ntraining:\n  accelerator: cpu\n  precision: 32-true\n",
+        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n  static_file: fj_HR.nc\n  static_feature_set: terrain-mask-v1\nsplit:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\ntraining:\n  accelerator: cpu\n  precision: 32-true\n",
         encoding="utf-8",
     )
     output = tmp_path / "inspection.json"
@@ -38,6 +38,7 @@ def test_prepare_statistics_cli_reuses_cache(
     statistics = tmp_path / "statistics.json"
     config.write_text(
         "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "  static_file: fj_HR.nc\n  static_feature_set: terrain-mask-v1\n"
         f"  statistics_file: {statistics}\n"
         "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n"
         "training:\n  accelerator: cpu\n  precision: 32-true\n",
@@ -77,6 +78,7 @@ def test_prepare_residual_statistics_cli_passes_arguments(
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "  static_file: fj_HR.nc\n  static_feature_set: terrain-mask-v1\n"
         "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n"
         "training:\n  accelerator: cpu\n  precision: 32-true\n",
         encoding="utf-8",
@@ -122,6 +124,7 @@ def test_visualize_diffusion_cli_passes_required_fixed_case_inputs(
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "  static_file: fj_HR.nc\n  static_feature_set: terrain-mask-v1\n"
         "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n",
         encoding="utf-8",
     )
@@ -169,6 +172,7 @@ def test_evaluate_cli_prints_portable_checkpoint_provenance(
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "  static_file: fj_HR.nc\n  static_feature_set: terrain-mask-v1\n"
         "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n",
         encoding="utf-8",
     )

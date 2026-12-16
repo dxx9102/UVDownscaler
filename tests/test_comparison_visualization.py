@@ -326,6 +326,7 @@ def test_comparison_cli_passes_case_report_inputs(tmp_path: Path, monkeypatch) -
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "  static_file: fj_HR.nc\n  static_feature_set: terrain-mask-v1\n"
         "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n",
         encoding="utf-8",
     )

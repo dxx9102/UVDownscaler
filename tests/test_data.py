@@ -394,7 +394,7 @@ def test_training_statistics_ignore_validation_targets(tmp_path: Path) -> None:
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\nsplit:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\ntraining:\n  accelerator: cpu\n  precision: 32-true\n",
+        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n  static_file: fj_HR.nc\n  static_feature_set: terrain-mask-v1\nsplit:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\ntraining:\n  accelerator: cpu\n  precision: 32-true\n",
         encoding="utf-8",
     )
     regular = load_config(config_path, environ={"UVDOWNSCALER_DATA_ROOT": str(regular_root)})
@@ -498,7 +498,7 @@ def test_missing_target_is_rejected(tmp_path: Path) -> None:
     create_synthetic_data(root, missing=True)
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\nsplit:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\ntraining:\n  accelerator: cpu\n  precision: 32-true\n",
+        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n  static_file: fj_HR.nc\n  static_feature_set: terrain-mask-v1\nsplit:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\ntraining:\n  accelerator: cpu\n  precision: 32-true\n",
         encoding="utf-8",
     )
     config = load_config(config_path, environ={"UVDOWNSCALER_DATA_ROOT": str(root)})

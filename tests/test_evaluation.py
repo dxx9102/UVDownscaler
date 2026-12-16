@@ -577,6 +577,29 @@ def test_evaluate_split_monthly_baseline_and_diffusion_accumulation(
     assert "fair_crps" not in result["speed_bins"]["speed_0_3"]["metrics"]["all"]
     assert "spread" not in result["monthly"]["2024-01"]["speed_bins"]["speed_0_3"]["metrics"]["all"]
 
+    swapped = evaluation.evaluate_split(
+        config,
+        stage="diffusion",
+        checkpoint="unused",
+        split="val",
+        device_request="cpu",
+        metric_mask=lambda batch: 1.0 - batch["mask"],
+        metric_mask_label="swapped_mask",
+    )
+    assert swapped["metric_mask_source"] == "swapped_mask"
+    assert swapped["metrics"]["all"] == result["metrics"]["all"]
+    assert swapped["metrics"]["land"]["vector_rmse"] == result["metrics"]["sea"]["vector_rmse"]
+    assert swapped["metrics"]["sea"]["vector_rmse"] == result["metrics"]["land"]["vector_rmse"]
+    with pytest.raises(ValueError, match="binary"):
+        evaluation.evaluate_split(
+            config,
+            stage="diffusion",
+            checkpoint="unused",
+            split="val",
+            device_request="cpu",
+            metric_mask=lambda batch: torch.full_like(batch["mask"], 0.5),
+        )
+
     limited = evaluation.evaluate_split(
         config, stage="diffusion", checkpoint="unused", split="val", device_request="cpu", limit=3
     )

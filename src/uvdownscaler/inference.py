@@ -10,7 +10,14 @@ from torch import Tensor
 
 from uvdownscaler.checkpoint import load_checkpoint_bundle, residual_statistics_from_payload
 from uvdownscaler.config import ProjectConfig
-from uvdownscaler.data import ResidualStatistics, TrainingStatistics, data_contract
+from uvdownscaler.data import (
+    NORMALIZATION_VERSION,
+    TIME_FEATURE_ORDER,
+    TIME_FEATURE_VERSION,
+    ResidualStatistics,
+    TrainingStatistics,
+    static_file_fingerprint,
+)
 from uvdownscaler.errors import ConfigurationError
 from uvdownscaler.models.deterministic import DeterministicUNet, build_deterministic_input
 from uvdownscaler.models.diffusion import EDMPrecond, sample_heun
@@ -57,21 +64,39 @@ class WindInference:
         self.model = model.to(device).eval()
         self.statistics: TrainingStatistics = statistics
         self.payload = payload
+        self.feature_set = payload["data_contract"].get("static_feature_set", "terrain-mask-v1")
         self.device = device
-        expected_contract = data_contract(config)
+        checkpoint_contract = payload["data_contract"]
+        expected_contract = {
+            "low_res_variables": list(config.data.low_res_variables),
+            "high_res_variables": list(config.data.high_res_variables),
+            "history_hours": config.data.history_hours,
+            "time_feature_version": TIME_FEATURE_VERSION,
+            "time_feature_order": TIME_FEATURE_ORDER,
+            "normalization_version": NORMALIZATION_VERSION,
+            "terrain_normalization": "land_only_signed_log1p_sea_zero",
+        }
         for key in (
             "low_res_variables",
             "high_res_variables",
             "history_hours",
-            "model_channels",
             "time_feature_version",
             "time_feature_order",
             "normalization_version",
             "terrain_normalization",
         ):
-            if payload["data_contract"].get(key) != expected_contract[key]:
+            if checkpoint_contract.get(key) != expected_contract[key]:
+                raise ConfigurationError(f"Checkpoint data contract field {key!r} is incompatible.")
+        if "static_fingerprint" in checkpoint_contract:
+            try:
+                current_fingerprint = static_file_fingerprint(config, self.feature_set)
+            except Exception as exc:
                 raise ConfigurationError(
-                    f"Checkpoint data contract field {key!r} is incompatible with configuration."
+                    f"Cannot inspect static file for checkpoint compatibility: {exc}"
+                ) from exc
+            if checkpoint_contract["static_fingerprint"] != current_fingerprint:
+                raise ConfigurationError(
+                    "Static feature file fingerprint is incompatible with checkpoint."
                 )
         self.deterministic: DeterministicUNet | None = None
         self.residual_statistics: ResidualStatistics | None = None
@@ -113,7 +138,12 @@ class WindInference:
 
         assert self.deterministic is not None
         moved = {key: value.to(self.device) for key, value in batch.items()}
-        return deterministic_physical_prediction(self.deterministic, moved, self.statistics)
+        feature_set = getattr(self, "feature_set", "terrain-mask-v1")
+        if feature_set == "terrain-mask-v1":
+            return deterministic_physical_prediction(self.deterministic, moved, self.statistics)
+        return deterministic_physical_prediction(
+            self.deterministic, moved, self.statistics, feature_set=feature_set
+        )
 
     @torch.no_grad()
     def deterministic_batch(self, batch: dict[str, Tensor]) -> Tensor:
@@ -138,7 +168,19 @@ class WindInference:
         else:
             deterministic_prediction, deterministic_residual = deterministic
         moved = {key: value.to(self.device) for key, value in batch.items()}
-        base_condition = build_deterministic_input(moved["wind"], moved["terrain"], moved["mask"])
+        feature_set = getattr(self, "feature_set", "terrain-mask-v1")
+        if feature_set == "terrain-mask-v1":
+            base_condition = build_deterministic_input(
+                moved["wind"], moved["terrain"], moved["mask"]
+            )
+        else:
+            base_condition = build_deterministic_input(
+                moved["wind"],
+                moved["terrain"],
+                moved["mask"],
+                moved.get("distance"),
+                feature_set=feature_set,
+            )
         condition = torch.cat((base_condition, deterministic_residual), dim=1)
         centered_members = sample_heun(
             self.model,
@@ -151,6 +193,7 @@ class WindInference:
             seed=self.seed if seed is None else seed,
             time_features=moved["time_features"],
             member_chunk_size=self.member_chunk_size,
+            region_mask=moved["mask"],
         )
         residual_means = centered_members.new_tensor(
             [self.residual_statistics.u_mean, self.residual_statistics.v_mean]
