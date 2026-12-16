@@ -22,6 +22,7 @@ from uvdownscaler.data import (
     close_worker_files,
 )
 from uvdownscaler.inference import WindInference, inference_loader_batch_size, resolve_device
+from uvdownscaler.portable_paths import PORTABLE_DATA_ROOT, artifact_path
 
 REGION_NAMES = ("all", "land", "sea")
 COORDINATE_SPACE_NAMES = ("target_normalized", "physical")
@@ -594,7 +595,16 @@ def write_residual_scale_diagnostics(
     destination.mkdir(parents=True, exist_ok=True)
     json_path = destination / "residual_scale_decomposition.json"
     csv_path = destination / "residual_scale_decomposition.csv"
-    json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    portable_payload = dict(payload)
+    metadata = dict(payload.get("metadata", {}))
+    if metadata.get("checkpoint"):
+        metadata["checkpoint"] = artifact_path(metadata["checkpoint"])
+    if metadata.get("data_root"):
+        metadata["data_root"] = PORTABLE_DATA_ROOT.as_posix()
+    portable_payload["metadata"] = metadata
+    json_path.write_text(
+        json.dumps(portable_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(
             handle,

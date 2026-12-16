@@ -20,7 +20,7 @@ from uvdownscaler.data import (
     save_statistics,
 )
 from uvdownscaler.errors import UVDownscalerError
-from uvdownscaler.evaluation import evaluate_split, write_metrics
+from uvdownscaler.evaluation import evaluate_split, render_metrics, write_metrics
 from uvdownscaler.prediction import predict_split
 from uvdownscaler.training import prepare_residual_statistics, train_stage
 from uvdownscaler.visualization import (
@@ -209,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
                 device_request=args.device,
                 limit=args.limit,
             )
-            rendered = json.dumps(result, indent=2, ensure_ascii=False)
+            rendered = render_metrics(result)
             print(rendered)
             if args.output:
                 write_metrics(result, args.output)

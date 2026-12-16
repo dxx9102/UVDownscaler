@@ -22,6 +22,7 @@ from uvdownscaler.inference import (
     inference_loader_batch_size,
     resolve_device,
 )
+from uvdownscaler.portable_paths import artifact_path
 
 
 @dataclass
@@ -485,6 +486,14 @@ def write_metrics(result: dict[str, Any], path: str | Path) -> None:
 
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(
-        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    destination.write_text(render_metrics(result) + "\n", encoding="utf-8")
+
+
+def render_metrics(result: dict[str, Any]) -> str:
+    """Serialize metrics with a relocatable checkpoint provenance path."""
+
+    portable_result = dict(result)
+    checkpoint = portable_result.get("checkpoint")
+    if isinstance(checkpoint, str) and Path(checkpoint).is_absolute():
+        portable_result["checkpoint"] = artifact_path(checkpoint)
+    return json.dumps(portable_result, indent=2, ensure_ascii=False)

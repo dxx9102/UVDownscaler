@@ -437,11 +437,27 @@ def test_visualize_diffusion_samples_only_fixed_cases_with_original_index_seed(
     summary = json.loads(paths["case_summary"].read_text(encoding="utf-8"))
     assert [case["index"] for case in summary["cases"]] == [2, 5]
     assert [case["seed"] for case in summary["cases"]] == [101, 102]
-    assert paths["diffusion_metrics"].read_text() == diffusion_metrics_path.read_text()
-    assert paths["deterministic_metrics"].read_text() == deterministic_metrics_path.read_text()
+    copied_diffusion = json.loads(paths["diffusion_metrics"].read_text())
+    copied_deterministic = json.loads(paths["deterministic_metrics"].read_text())
+    assert not Path(copied_diffusion["checkpoint"]).is_absolute()
+    assert Path(copied_diffusion["checkpoint"]).resolve() == diffusion_checkpoint.resolve()
+    assert not Path(copied_deterministic["checkpoint"]).is_absolute()
+    assert Path(copied_deterministic["checkpoint"]).resolve() == deterministic_checkpoint.resolve()
+    assert {key: value for key, value in copied_diffusion.items() if key != "checkpoint"} == {
+        key: value for key, value in diffusion_metrics.items() if key != "checkpoint"
+    }
+    assert {key: value for key, value in copied_deterministic.items() if key != "checkpoint"} == {
+        key: value for key, value in deterministic_metrics.items() if key != "checkpoint"
+    }
     metadata = json.loads(paths["metadata"].read_text(encoding="utf-8"))
     assert metadata["case_sampling"]["diffusion_ensemble_calls"] == 2
     assert metadata["validation"]["case_indices_and_timestamps_match_test_split"] is True
+    for value in metadata["inputs"].values():
+        assert not Path(value).is_absolute()
+    for value in metadata["copied_metrics"].values():
+        assert not Path(value).is_absolute()
+    assert not Path(metadata["case_summary"]).is_absolute()
+    assert all(not Path(value).is_absolute() for value in metadata["output_files"])
 
 
 def test_real_wind_inference_reuses_supplied_deterministic_prediction(monkeypatch) -> None:

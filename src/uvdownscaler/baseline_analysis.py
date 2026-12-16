@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import dataclasses
 import json
@@ -18,6 +19,7 @@ import numpy as np
 
 from uvdownscaler.config import ProjectConfig
 from uvdownscaler.data import NetCDFCatalog, UVDownscalerDataset, close_worker_files
+from uvdownscaler.portable_paths import PORTABLE_DATA_ROOT, artifact_path, data_path
 
 _SPEED_BINS = (
     ("speed_0_3", 0.0, 3.0),
@@ -177,14 +179,14 @@ def analyze_baseline_residuals(
     finally:
         close_worker_files(dataset)
     used_low = {
-        str(catalog.low_time_locations[t][0].resolve())
+        str(catalog.low_time_locations[t][0])
         for timestamp in times
         for t in (
             timestamp - np.timedelta64(offset, "h")
             for offset in range(config.data.history_hours, -1, -1)
         )
     }
-    used_high = {str(catalog.high_time_locations[timestamp][0].resolve()) for timestamp in times}
+    used_high = {str(catalog.high_time_locations[timestamp][0]) for timestamp in times}
     period_times: dict[str, list[str]] = defaultdict(list)
     for timestamp in times:
         rendered = np.datetime_as_string(timestamp, unit="s")
@@ -198,7 +200,7 @@ def analyze_baseline_residuals(
             "source_files": {
                 "low_res": sorted(used_low),
                 "high_res": sorted(used_high),
-                "static": [str(catalog.static_file.resolve())],
+                "static": [str(catalog.static_file)],
             },
             "config": dataclasses.asdict(config),
             "period_info": {
@@ -261,6 +263,32 @@ def write_baseline_analysis(payload: dict[str, Any], output_dir: str | Path) -> 
     svg_path = destination / "baseline_residuals.svg"
     histogram = payload.get("histograms", {})
     json_payload = {key: value for key, value in payload.items() if key != "histograms"}
+    metadata = copy.deepcopy(json_payload.get("metadata", {}))
+    json_payload["metadata"] = metadata
+    root = metadata.get("config", {}).get("data", {}).get("root")
+    if root:
+        source_files = metadata.get("source_files", {})
+        metadata["source_files"] = {
+            key: [data_path(value, root) for value in paths] for key, paths in source_files.items()
+        }
+        metadata["config"]["data"]["root"] = PORTABLE_DATA_ROOT.as_posix()
+        for section, keys in {
+            "data": ("statistics_file",),
+            "training": (
+                "deterministic_checkpoint",
+                "diffusion_checkpoint",
+                "resume",
+                "log_dir",
+                "checkpoint_dir",
+            ),
+            "diffusion": ("residual_statistics_dir",),
+            "output": ("directory",),
+        }.items():
+            values = metadata["config"].get(section, {})
+            for key in keys:
+                value = values.get(key)
+                if value and Path(value).is_absolute():
+                    values[key] = artifact_path(value)
     json_path.write_text(
         json.dumps(json_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )

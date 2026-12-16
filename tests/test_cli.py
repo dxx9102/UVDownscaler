@@ -161,3 +161,35 @@ def test_visualize_diffusion_cli_passes_required_fixed_case_inputs(
         "case_report": Path("case-report"),
         "output_dir": Path("output"),
     }
+
+
+def test_evaluate_cli_prints_portable_checkpoint_provenance(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("UVDOWNSCALER_DATA_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "uvdownscaler.cli.evaluate_split",
+        lambda *args, **kwargs: {"checkpoint": str(tmp_path / "checkpoints" / "model.ckpt")},
+    )
+
+    code = main(
+        [
+            "evaluate",
+            "--config",
+            str(config_path),
+            "--stage",
+            "deterministic",
+            "--checkpoint",
+            "model.ckpt",
+        ]
+    )
+
+    assert code == 0
+    assert json.loads(capsys.readouterr().out) == {"checkpoint": "checkpoints/model.ckpt"}

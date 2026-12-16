@@ -14,9 +14,11 @@ from typing import Any
 
 from uvdownscaler.data import ResidualStatistics
 from uvdownscaler.errors import DataValidationError
+from uvdownscaler.portable_paths import PORTABLE_DATA_ROOT
 
 RESIDUAL_STATISTICS_ALGORITHM_VERSION = "truth-minus-deterministic-population-v1"
 _CACHE_SCHEMA_VERSION = 1
+_PORTABLE_CACHE_SCHEMA_VERSION = 2
 
 
 def sha256_file(path: str | Path) -> str:
@@ -65,6 +67,18 @@ def residual_statistics_cache_path(directory: str | Path, identity: dict[str, An
     return Path(directory).expanduser() / f"residual_statistics-{identity_hash}.json"
 
 
+def _persisted_cache_identity(identity: dict[str, Any]) -> dict[str, Any]:
+    """Encode data-root provenance portably while retaining strict runtime identity."""
+
+    persisted = dict(identity)
+    if "data_root" in identity:
+        persisted["data_root"] = PORTABLE_DATA_ROOT.as_posix()
+        persisted["runtime_data_root_sha256"] = hashlib.sha256(
+            str(identity["data_root"]).encode("utf-8")
+        ).hexdigest()
+    return persisted
+
+
 def load_or_compute_residual_statistics(
     directory: str | Path,
     identity: dict[str, Any],
@@ -95,9 +109,16 @@ def load_or_compute_residual_statistics(
                     "cell_count",
                 }:
                     raise ValueError("cache structure is invalid")
-                if payload["schema_version"] != _CACHE_SCHEMA_VERSION:
+                schema_version = payload["schema_version"]
+                if schema_version not in {_CACHE_SCHEMA_VERSION, _PORTABLE_CACHE_SCHEMA_VERSION}:
                     raise ValueError("unsupported cache schema")
-                if payload["identity"] != identity:
+                persisted_identity = payload["identity"]
+                expected_identity = (
+                    _persisted_cache_identity(identity)
+                    if schema_version == _PORTABLE_CACHE_SCHEMA_VERSION
+                    else identity
+                )
+                if persisted_identity != expected_identity:
                     raise ValueError("cache identity does not match current model/data")
                 sample_count = payload["cell_count"]
                 if (
@@ -136,9 +157,13 @@ def load_or_compute_residual_statistics(
             validated = ResidualStatistics.from_dict(statistics.to_dict())
         except (AttributeError, DataValidationError) as exc:
             raise DataValidationError(f"Computed residual statistics are invalid: {exc}") from exc
+        persisted_identity = _persisted_cache_identity(identity)
+        schema_version = (
+            _PORTABLE_CACHE_SCHEMA_VERSION if "data_root" in identity else _CACHE_SCHEMA_VERSION
+        )
         payload = {
-            "schema_version": _CACHE_SCHEMA_VERSION,
-            "identity": identity,
+            "schema_version": schema_version,
+            "identity": persisted_identity,
             "statistics": validated.to_dict(),
             "cell_count": sample_count,
         }

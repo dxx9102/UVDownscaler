@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -38,6 +39,12 @@ def test_baseline_analysis_preserves_periods_regions_and_counts(project_config, 
     }
     rendered = json.loads(output["json"].read_text())
     assert rendered["metadata"]["samples"] == 1
+    assert rendered["metadata"]["config"]["data"]["root"] == "data/uv10"
+    assert all(
+        not Path(path).is_absolute()
+        for paths in rendered["metadata"]["source_files"].values()
+        for path in paths
+    )
     assert "histograms" not in rendered
     assert "P5-P95" in output["svg"].read_text()
     assert "p99" in output["csv"].read_text().splitlines()[0]

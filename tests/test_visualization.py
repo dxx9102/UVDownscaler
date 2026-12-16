@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -276,6 +277,9 @@ def test_visualize_pipeline_writes_scope_comparison_and_coordinate_arrays(
     )
 
     metadata = __import__("json").loads(paths["metadata"].read_text())
+    assert not Path(metadata["checkpoint"]).is_absolute()
+    assert Path(metadata["checkpoint"]).resolve() == checkpoint.resolve()
+    assert not Path(metadata["metrics_json"]).is_absolute()
     assert metadata["summary_matches_grid_sample_scope"] == "unknown"
     assert metadata["source_json_pooled_comparison"]["same_scope_comparison_valid"] is False
     assert metadata["source_json_pooled_comparison"]["overall_region_deltas"]["all"]["vector_rmse"][
@@ -288,4 +292,9 @@ def test_visualize_pipeline_writes_scope_comparison_and_coordinate_arrays(
     with np.load(paths["grid_statistics"]) as grid:
         np.testing.assert_array_equal(grid["latitude_deg_n"], [2.0, 1.0])
         np.testing.assert_array_equal(grid["longitude_deg_e"], [100.0, 101.0])
-    assert paths["evaluation_summary"].read_text() == metrics_path.read_text()
+    rendered_summary = __import__("json").loads(paths["evaluation_summary"].read_text())
+    source_summary = __import__("json").loads(metrics_path.read_text())
+    assert Path(rendered_summary["checkpoint"]).resolve() == checkpoint.resolve()
+    assert {key: value for key, value in rendered_summary.items() if key != "checkpoint"} == {
+        key: value for key, value in source_summary.items() if key != "checkpoint"
+    }

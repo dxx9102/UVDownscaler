@@ -65,7 +65,7 @@ def test_residual_statistics_cache_rejects_identity_mismatch(tmp_path: Path) -> 
 
 
 def test_residual_statistics_cache_force_replaces_corrupt_cache(tmp_path: Path) -> None:
-    identity = {"model": "abc"}
+    identity = {"model": "abc", "data_root": str(tmp_path / "dataset")}
     cache = residual_statistics_cache_path(tmp_path, identity)
     cache.write_text("not json", encoding="utf-8")
     calls = 0
@@ -78,7 +78,25 @@ def test_residual_statistics_cache_force_replaces_corrupt_cache(tmp_path: Path) 
     result = load_or_compute_residual_statistics(tmp_path, identity, compute, force=True)
     assert result == (ResidualStatistics(1.0, 2.0, 3.0), 12, False)
     assert calls == 1
-    assert json.loads(cache.read_text(encoding="utf-8"))["statistics"]["sigma_data"] == 3.0
+    written = json.loads(cache.read_text(encoding="utf-8"))
+    assert written["statistics"]["sigma_data"] == 3.0
+    assert written["schema_version"] == 2
+    assert written["identity"]["data_root"] == "data/uv10"
+    assert written["identity"]["runtime_data_root_sha256"]
+
+
+def test_portable_cache_rejects_payload_renamed_from_another_data_root(tmp_path: Path) -> None:
+    identity_a = {"model": "same", "data_root": str(tmp_path / "data-a")}
+    identity_b = {"model": "same", "data_root": str(tmp_path / "data-b")}
+
+    def compute() -> tuple[ResidualStatistics, int]:
+        return ResidualStatistics(0.0, 0.0, 1.0), 10
+
+    load_or_compute_residual_statistics(tmp_path, identity_a, compute)
+    payload = json.loads(residual_statistics_cache_path(tmp_path, identity_a).read_text())
+    residual_statistics_cache_path(tmp_path, identity_b).write_text(json.dumps(payload))
+    with pytest.raises(DataValidationError, match="identity does not match"):
+        load_or_compute_residual_statistics(tmp_path, identity_b, compute)
 
 
 def test_distinct_identities_coexist_and_checkpoint_location_is_not_identity(

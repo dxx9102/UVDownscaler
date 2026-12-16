@@ -29,18 +29,16 @@ UVDownscaler 是一个面向福建近海区域的深度学习风场降尺度项�
 调制 stem、每级下采样块、bottleneck 和每级上采样块；所有 FiLM 投影初始为零，因此
 训练开始时为恒等变换。时间向量不作为空间条件通道，扩散网络的空间条件仍为 10 通道。
 
-数据文件不进入仓库。配置中使用 `${UVDOWNSCALER_DATA_ROOT}` 指向数据目录：
+数据文件不进入仓库。将 NetCDF 文件放在项目根目录下的 `data/uv10/`，或将该目录链接到
+现有数据目录。然后在项目根目录复制配置示例：
 
 ```bash
 cp .env.example .env
-# 编辑 .env，将路径改为实际数据目录
 ```
 
-提交包装脚本也会在项目根目录存在 `.env` 且环境变量未设置或为空时加载该文件；已导出的
-环境变量优先。可复制 `.env.example` 为 `.env` 后修改路径。`.env` 是 shell 代码而不是
-纯键值文件，只加载自己创建且可信的文件。提交包装脚本中的相对路径按提交命令的当前工作
-目录解释；直接运行训练包装脚本时，脚本会先切换到项目目录，因此相对路径按项目目录解释。
-建议始终配置绝对路径，尤其是提交到集群时。
+提交包装脚本在 `UVDOWNSCALER_DATA_ROOT` 未设置或为空时加载项目根目录的 `.env`。已导出的
+非空变量优先。`.env` 是 shell 代码，只加载可信的文件。使用示例里的相对路径时，从项目根目录
+运行提交命令。提交包装脚本按调用时的工作目录解析该路径，训练作业脚本会先切换到项目根目录。
 
 训练前先为当前训练年份和数据版本生成归一化统计缓存。低分辨率输入风场在原网格上
 按训练样本的三个历史时刻统计，目标风场使用高分辨率训练目标统计：
@@ -389,9 +387,10 @@ scripts/submit_residual_statistics_yhbatch.sh \
 缓存写入 `diffusion.residual_statistics_dir`，默认目录为
 `outputs/statistics/diffusion/residual`，文件名为
 `residual_statistics-<canonical-identity-sha256>.json`。身份包含确定性 checkpoint SHA256、
-训练时刻全集、数据根目录、训练文件元数据及算法版本，不同身份的缓存可以并存。缓存损坏时会
-报错；需要重算当前身份时，在上一节的准备命令中保留 `--checkpoint` 并追加 `--force`。扩散训练
-缺少缓存时会自动计算，断点恢复会校验缓存身份及统计值，避免静默使用不匹配的统计。
+训练时刻全集、数据根目录、训练文件元数据及算法版本，不同身份的缓存可以并存。新缓存的
+JSON 使用相对路径 `data/uv10`，匹配时仍校验实际数据目录。数据目录迁移后会生成新的缓存。
+缓存损坏时会报错。需要重算当前身份时，在上一节的准备命令中保留 `--checkpoint` 并追加
+`--force`。扩散训练缺少缓存时会自动计算，断点恢复会校验缓存身份及统计值。
 
 残差统计准备阶段冻结确定性模型，遍历训练目标计算 `truth - deterministic_prediction`；之后
 训练预条件去噪网络。条件为三时刻风场、静态场及确定性组合残差，共 10 个空间通道；目标
@@ -502,8 +501,10 @@ m/s；exact 边界值进入右侧档位，末档的 `upper_mps` 为 JSON `null`�
 `0.0`。模型和 baseline 使用完全相同的真值风速及区域掩码。每档 `metrics` 与
 `baseline_metrics` 提供确定性的 `all/land/sea` 指标；扩散阶段也只使用集合均值计算这些
 分档指标，不在每档重复输出 `fair_crps`、`spread` 或 spread-skill 指标。
-顶层 `checkpoint` 字段记录本次实际加载的 checkpoint 规范化绝对路径（相对路径和符号链接
-会在评估开始时解析）。
+顶层 `checkpoint` 字段记录本次实际加载的 checkpoint 路径，相对于运行命令时的工作目录。
+仓库的作业脚本会从项目根目录运行命令。迁移时可以保留 `outputs/` 和 `reports/` 的目录结构，
+从新机器的项目根目录读取这些 JSON。诊断报告使用 `data/uv10` 表示数据根目录，可将配套
+NetCDF 数据放在该目录，或将该目录链接到 `UVDOWNSCALER_DATA_ROOT` 指向的位置。
 
 预测和评估会为每个 DataLoader batch 使用 `diffusion.seed + batch_index` 派生种子。
 相同配置和数据顺序下，完整 seed 序列及输出可复现，同时避免不同目标时刻重复使用同一张
@@ -618,7 +619,7 @@ split 对应。可视化不提供 `--limit`，不会遍历或采样未选案例�
 输出目录包含 aggregate PNG/PDF（overall、MAE/u-v bias/方向误差分量、speed bins、
 monthly、error shares、ensemble diagnostics）、每个案例的 compact PNG/PDF、
 `case_summary.json`、`metadata.json`，以及两份输入 metrics JSON 的副本。
-`metadata.json` 记录绝对输入路径、checkpoint 采样设置、案例清单、校验状态和全部输出文件。
+`metadata.json` 记录相对输入路径、checkpoint 采样设置、案例清单、校验状态和全部输出文件。
 手动运行下面的 submit wrapper 时，它会创建
 `reports/diffusion-visualization-<timestamp>/` 和 `logs/`，再调用 `yhbatch` 提交 GPU 作业：
 
@@ -641,7 +642,7 @@ checkpoint 内嵌的确定性模型核对。每个案例生成一张 PNG/PDF，�
 `checkpoint.diffusion.seed + original_index // inference_batch_size`；每个固定案例
 只执行一次确定性前向，并将结果复用给扩散采样。
 
-输出目录包含 `figures/<label>.png|pdf` 和 `metadata.json`，后者记录绝对输入路径、
+输出目录包含 `figures/<label>.png|pdf` 和 `metadata.json`，后者记录相对输入路径、
 模型来源、案例映射、种子、采样设置和输出文件。该命令不生成汇总图，也不改变现有
 `visualize-diffusion` 输出。提交包装器会创建
 `reports/comparison-visualization-<timestamp>/` 和 `logs/`，再通过 `yhbatch` 提交：

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import shutil
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,12 +17,14 @@ from torch.utils.data import DataLoader
 from uvdownscaler.checkpoint import load_checkpoint_payload
 from uvdownscaler.config import ProjectConfig
 from uvdownscaler.data import NetCDFCatalog, UVDownscalerDataset, close_worker_files
+from uvdownscaler.evaluation import write_metrics
 from uvdownscaler.inference import (
     WindInference,
     diffusion_batch_seed,
     inference_loader_batch_size,
     resolve_device,
 )
+from uvdownscaler.portable_paths import artifact_path
 
 _REGIONS = ("all", "land", "sea")
 _SPEED_BINS = ((0.0, 3.0), (3.0, 5.0), (5.0, 8.0), (8.0, 12.0), (12.0, math.inf))
@@ -37,6 +38,8 @@ _DIFFUSION_SETTING_KEYS = (
     "sigma_max",
     "rho",
 )
+
+
 _CASE_LABEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _BASELINE_METRIC_TOLERANCE = {"rel_tol": 1.0e-6, "abs_tol": 1.0e-9}
 _ERROR_COMPONENT_METRICS = (
@@ -900,8 +903,8 @@ def visualize_deterministic(
 
     metadata = {
         "created_at_utc": datetime.now(UTC).isoformat(),
-        "checkpoint": str(Path(checkpoint).expanduser().resolve()),
-        "metrics_json": str(metrics_path),
+        "checkpoint": artifact_path(checkpoint),
+        "metrics_json": artifact_path(metrics_path),
         "metrics_json_samples": metrics["samples"],
         "summary_scope": "full scope recorded by metrics_json; see metrics_json_samples",
         "summary_sample_range": {
@@ -985,7 +988,7 @@ def visualize_deterministic(
         encoding="utf-8",
     )
     summary_path = destination / "evaluation_summary.json"
-    summary_path.write_text(metrics_path.read_text(encoding="utf-8"), encoding="utf-8")
+    write_metrics(metrics, summary_path)
     return {
         "metadata": metadata_path,
         "evaluation_summary": summary_path,
@@ -1884,8 +1887,8 @@ def visualize_diffusion(
     figures_dir.mkdir(parents=True, exist_ok=True)
     diffusion_copy = destination / "diffusion_metrics.json"
     deterministic_copy = destination / "deterministic_metrics.json"
-    shutil.copyfile(diffusion_metrics_path, diffusion_copy)
-    shutil.copyfile(deterministic_metrics_path, deterministic_copy)
+    write_metrics(diffusion_metrics, diffusion_copy)
+    write_metrics(deterministic_metrics, deterministic_copy)
     aggregate_outputs = _plot_diffusion_aggregates(
         diffusion_metrics, deterministic_metrics, figures_dir
     )
@@ -1985,16 +1988,16 @@ def visualize_diffusion(
     metadata = {
         "created_at_utc": datetime.now(UTC).isoformat(),
         "inputs": {
-            "diffusion_checkpoint": str(checkpoint_path),
-            "deterministic_checkpoint": str(deterministic_checkpoint_path),
-            "diffusion_metrics_json": str(diffusion_metrics_path),
-            "deterministic_metrics_json": str(deterministic_metrics_path),
-            "case_report": str(report_dir),
-            "case_report_metadata": str(report_dir / "metadata.json"),
+            "diffusion_checkpoint": artifact_path(checkpoint_path),
+            "deterministic_checkpoint": artifact_path(deterministic_checkpoint_path),
+            "diffusion_metrics_json": artifact_path(diffusion_metrics_path),
+            "deterministic_metrics_json": artifact_path(deterministic_metrics_path),
+            "case_report": artifact_path(report_dir),
+            "case_report_metadata": artifact_path(report_dir / "metadata.json"),
         },
         "copied_metrics": {
-            "diffusion": str(diffusion_copy),
-            "deterministic": str(deterministic_copy),
+            "diffusion": artifact_path(diffusion_copy),
+            "deterministic": artifact_path(deterministic_copy),
         },
         "diffusion_sampling": {
             key: settings[key] for key in (*_DIFFUSION_SETTING_KEYS, "inference_batch_size")
@@ -2017,8 +2020,8 @@ def visualize_diffusion(
             "ensemble_members_match_checkpoint": True,
             "case_indices_and_timestamps_match_test_split": True,
         },
-        "case_summary": str(case_summary_path),
-        "output_files": [str(path) for path in output_files],
+        "case_summary": artifact_path(case_summary_path),
+        "output_files": [artifact_path(path) for path in output_files],
     }
     metadata_path.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
@@ -2234,7 +2237,7 @@ def visualize_comparison(
                         "timestamp": case["timestamp"],
                         "batch_index": batch_index,
                         "seed": seed,
-                        "figures": [str(path) for path in case_outputs],
+                        "figures": [artifact_path(path) for path in case_outputs],
                     }
                 )
     finally:
@@ -2244,10 +2247,10 @@ def visualize_comparison(
     metadata = {
         "created_at_utc": datetime.now(UTC).isoformat(),
         "inputs": {
-            "diffusion_checkpoint": str(checkpoint_path),
-            "deterministic_checkpoint": str(deterministic_checkpoint_path),
-            "case_report": str(report_dir),
-            "case_report_metadata": str(report_dir / "metadata.json"),
+            "diffusion_checkpoint": artifact_path(checkpoint_path),
+            "deterministic_checkpoint": artifact_path(deterministic_checkpoint_path),
+            "case_report": artifact_path(report_dir),
+            "case_report_metadata": artifact_path(report_dir / "metadata.json"),
         },
         "panel_order": [
             "target",
@@ -2272,7 +2275,7 @@ def visualize_comparison(
             "case_indices_and_timestamps_match_test_split": True,
             "grid_and_coordinates_match_checkpoint": True,
         },
-        "output_files": [str(path) for path in output_files],
+        "output_files": [artifact_path(path) for path in output_files],
     }
     metadata_path.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",

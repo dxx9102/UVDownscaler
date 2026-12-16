@@ -19,6 +19,7 @@ from uvdownscaler.data import (
 from uvdownscaler.errors import CheckpointCompatibilityError
 from uvdownscaler.models.deterministic import DeterministicUNet
 from uvdownscaler.models.diffusion import EDMPrecond
+from uvdownscaler.portable_paths import artifact_path
 
 BUNDLE_SCHEMA_VERSION = 3
 Stage = Literal["deterministic", "diffusion"]
@@ -44,6 +45,17 @@ def save_checkpoint_bundle(
     destination.parent.mkdir(parents=True, exist_ok=True)
     serialized_config = config.to_dict()
     serialized_config["data"]["root"] = "${UVDOWNSCALER_DATA_ROOT}"
+    training_config = serialized_config.get("training", {})
+    for key in (
+        "log_dir",
+        "checkpoint_dir",
+        "deterministic_checkpoint",
+        "diffusion_checkpoint",
+        "resume",
+    ):
+        value = training_config.get(key)
+        if isinstance(value, str) and Path(value).is_absolute():
+            training_config[key] = artifact_path(value)
     architecture_model = model
     if not isinstance(architecture_model, (DeterministicUNet, EDMPrecond)):
         raise CheckpointCompatibilityError("Cannot identify checkpoint architecture model.")

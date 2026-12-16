@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -267,8 +268,8 @@ def test_test_evaluation_preloads_after_limit_and_logs_summary(
     assert result["checkpoint"] == str(checkpoint.resolve())
     metrics_path = tmp_path / "metrics" / "deterministic_test.json"
     write_metrics(result, metrics_path)
-    assert json.loads(metrics_path.read_text(encoding="utf-8"))["checkpoint"] == str(
-        checkpoint.resolve()
+    assert (
+        json.loads(metrics_path.read_text(encoding="utf-8"))["checkpoint"] == "deterministic.ckpt"
     )
     assert result["samples"] == 1
     assert set(result["baseline_metrics"]) == {"all", "land", "sea"}
@@ -302,6 +303,64 @@ def test_test_evaluation_preloads_after_limit_and_logs_summary(
     )
     assert calls == []
     assert disabled_result["metrics"] == result["metrics"]
+
+
+def test_checkpoint_bundle_stores_relative_training_artifact_paths(
+    project_config: ProjectConfig, tmp_path: Path, monkeypatch
+) -> None:
+    catalog = NetCDFCatalog(project_config)
+    statistics = compute_training_statistics(catalog)
+    source_root = tmp_path / "source"
+    artifact_dir = source_root / "artifacts"
+    artifact_dir.mkdir(parents=True)
+    deterministic_checkpoint = artifact_dir / "deterministic.ckpt"
+    deterministic_checkpoint.touch()
+    absolute_paths = {
+        "log_dir": source_root / "logs",
+        "checkpoint_dir": artifact_dir,
+        "deterministic_checkpoint": deterministic_checkpoint,
+        "diffusion_checkpoint": artifact_dir / "diffusion.ckpt",
+        "resume": source_root / "resume.ckpt",
+    }
+    for field, value in absolute_paths.items():
+        setattr(project_config.training, field, str(value))
+    monkeypatch.chdir(source_root)
+
+    path = save_checkpoint_bundle(
+        absolute_paths["diffusion_checkpoint"],
+        stage="diffusion",
+        model=EDMPrecond(sigma_data=1.0, base_channels=4, depth=2),
+        config=project_config,
+        statistics=statistics,
+        latitude=catalog.high_lat,
+        longitude=catalog.high_lon,
+        residual_statistics=ResidualStatistics(0.0, 0.0, 1.0),
+        deterministic_model=DeterministicUNet(base_channels=4, depth=2),
+    )
+    payload = load_checkpoint_payload(path)
+    training = payload["config"]["training"]
+
+    assert training == {
+        **project_config.to_dict()["training"],
+        "log_dir": "logs",
+        "checkpoint_dir": "artifacts",
+        "deterministic_checkpoint": "artifacts/deterministic.ckpt",
+        "diffusion_checkpoint": "artifacts/diffusion.ckpt",
+        "resume": "resume.ckpt",
+    }
+    relocated_root = tmp_path / "relocated"
+    shutil.copytree(source_root, relocated_root)
+    monkeypatch.chdir(relocated_root)
+
+    import uvdownscaler.visualization as visualization
+
+    relocated_payload = load_checkpoint_payload("artifacts/diffusion.ckpt")
+    settings, resolved_checkpoint = visualization._validate_comparison_inputs(
+        case_report_metadata={"checkpoint": "artifacts/deterministic.ckpt"},
+        checkpoint_payload=relocated_payload,
+    )
+    assert resolved_checkpoint == relocated_root / "artifacts" / "deterministic.ckpt"
+    assert settings["ensemble_members"] == project_config.diffusion.ensemble_members
 
 
 def test_diffusion_batch_seed_sequence_is_stable() -> None:
