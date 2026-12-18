@@ -202,6 +202,26 @@ def _datetime64(value: Any) -> np.datetime64:
     return np.datetime64(value, "s")
 
 
+def parse_time_bound(value: str | np.datetime64, *, label: str = "timestamp") -> np.datetime64:
+    """Parse one timezone-naive ISO date or timestamp to second precision."""
+
+    if not isinstance(value, (str, np.datetime64)):
+        raise ValueError(f"{label} must be an ISO-8601 date or timestamp: {value!r}")
+    text = value.strip() if isinstance(value, str) else value
+    if isinstance(text, str):
+        if not text:
+            raise ValueError(f"{label} cannot be empty.")
+        if text.endswith(("Z", "z")):
+            raise ValueError(f"{label} must be timezone-naive without a UTC offset: {value!r}")
+    try:
+        parsed = np.datetime64(text, "s")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be an ISO-8601 date or timestamp: {value!r}") from exc
+    if np.isnat(parsed):
+        raise ValueError(f"{label} cannot be NaT.")
+    return parsed
+
+
 def _iso(value: np.datetime64 | datetime | None) -> str | None:
     if value is None:
         return None
@@ -559,6 +579,29 @@ class NetCDFCatalog:
             raise ValueError(f"Unknown split {split!r}; choose train, val, or test.")
         return list(self.split_times[split])
 
+    def times_between(
+        self, start: str | np.datetime64, end: str | np.datetime64
+    ) -> list[np.datetime64]:
+        """Return complete target times in the half-open interval ``[start, end)``."""
+
+        start_time = parse_time_bound(start, label="start")
+        end_time = parse_time_bound(end, label="end")
+        if start_time >= end_time:
+            raise ValueError(f"Period start must be earlier than end: {start_time} >= {end_time}.")
+        candidates = sorted(
+            {
+                timestamp
+                for split_times in self.split_times.values()
+                for timestamp in split_times
+                if start_time <= timestamp < end_time
+            }
+        )
+        if not candidates:
+            raise DataValidationError(
+                f"No complete target samples exist in [{start_time}, {end_time})."
+            )
+        return candidates
+
     def ensure_high_res_cached(self, times: Iterable[np.datetime64]) -> None:
         """Load only high-resolution arrays needed by ``times`` before worker fork."""
 
@@ -876,17 +919,38 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
         catalog: NetCDFCatalog,
         split: str,
         statistics: TrainingStatistics | None = None,
+        *,
+        times: Iterable[np.datetime64] | None = None,
     ) -> None:
         self.catalog = catalog
         self.split = split
-        self.times = catalog.times_for_split(split)
+        self.times = (
+            catalog.times_for_split(split)
+            if times is None
+            else [parse_time_bound(timestamp) for timestamp in times]
+        )
         if not self.times:
             raise DataValidationError(
                 f"Split {split!r} has no complete target samples. Run inspect-data for missing history."
             )
+        if times is not None:
+            if any(left >= right for left, right in zip(self.times, self.times[1:], strict=False)):
+                raise DataValidationError(
+                    "Explicit dataset times must be strictly increasing without duplicates."
+                )
+            valid_times = {
+                timestamp
+                for split_times in catalog.split_times.values()
+                for timestamp in split_times
+            }
+            invalid = [timestamp for timestamp in self.times if timestamp not in valid_times]
+            if invalid:
+                raise DataValidationError(
+                    f"Explicit dataset times are not complete configured samples: {invalid[:3]}."
+                )
         self.statistics = statistics
         self._files: _WorkerFiles | None = None
-        if self.catalog.config.data.cache_high_res and split in {"train", "val"}:
+        if times is None and self.catalog.config.data.cache_high_res and split in {"train", "val"}:
             self.catalog.ensure_high_res_cached(self.times)
 
     def __getstate__(self) -> dict[str, Any]:

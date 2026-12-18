@@ -510,6 +510,47 @@ NetCDF 数据放在该目录，或将该目录链接到 `UVDOWNSCALER_DATA_ROOT`
 相同配置和数据顺序下，完整 seed 序列及输出可复现，同时避免不同目标时刻重复使用同一张
 初始 Gaussian 噪声图。
 
+### 指定时间窗口评估与可视化
+
+`evaluate-period` 可对任意完整目标窗口 `[start, end)` 同时评估双线性插值 baseline、
+确定性 D1 和使用海陆双头的扩散模型。窗口允许跨年并跨验证/测试年份，统计只包含
+`start <= target_time < end` 的完整目标样本；命令会拒绝非 `land_sea` 扩散 checkpoint，
+并核对扩散 bundle 内嵌的 D1 路径及 `deterministic_model_state_dict` 是否与显式提供的
+D1 checkpoint 完全一致：
+
+```bash
+scripts/submit_period_evaluation_yhbatch.sh \
+  --deterministic-checkpoint outputs/deterministic-20261203-144959/checkpoints/deterministic.ckpt \
+  --diffusion-checkpoint outputs/diffusion-20261210-152941/checkpoints/diffusion.ckpt \
+  --start 2023-11-01 --end 2024-03-01
+```
+
+该示例覆盖 2023-11、2023-12、2024-01 和 2024-02。包装器默认只准备并提交
+`yhbatch -p a800x_595 -G 1` GPU 作业，创建唯一目录
+`reports/period-evaluation-<YYYYMMDD-HHMMSS>/` 并将 yhbatch 日志写入其 `logs/`；
+`--config`、`--limit` 和合法 `--set section.key=value` 会透传，`--output-dir`、
+`--device`、`--stage`、`--split` 和 `data.root` 由脚本固定或管理。快速检查可加
+`--limit 2`，完整窗口评估不要设置 `--limit`。
+
+运行目录包含：
+
+- `metrics/deterministic.json`、`metrics/diffusion.json`：窗口整体与按月的
+  `all/land/sea` 风速 RMSE、风向 MAE/RMSE、矢量和分量误差，以及 `baseline_metrics`；
+  扩散 JSON 还包含 `fair_crps`、`spread`、`spread_skill` 和 `ensemble_members`。
+- `figures/regional_wind_metrics_comparison.png|pdf`：全区域、陆地、海洋的
+  风速 RMSE、风向 MAE、风向 RMSE 三模型柱状图。
+- `figures/monthly_wind_speed_comparison.png|pdf`、
+  `figures/monthly_wind_direction_comparison.png|pdf`：按月的分区域风速与风向折线图。
+- `figures/cases/<label>.png|pdf`：依据 D1 在窗口内逐样本矢量 RMSE 选出的代表样例，
+  取 `typical`、`sea_high_wind`、`best_improvement` 和 `model_degradation` 对应的非空项。
+  每张图仅包含目标、双线性插值 baseline、确定性 D1、扩散集合均值四个共享标尺面板。
+- `case_summary.json`、`summary.md`、`metadata.json`：样例选择记录、中文指标汇总和
+  输入 checkpoint、采样设置、窗口样本数及校验状态。
+
+直接调用 CLI 时等价于 `uvdownscaler evaluate-period --config configs/default.yaml
+--data-root "$UVDOWNSCALER_DATA_ROOT" --deterministic-checkpoint <D1> --diffusion-checkpoint
+<diffusion> --start 2023-11-01 --end 2024-03-01 --output-dir reports/<run> --device cuda`。
+
 ### 扩散海陆双头对照实验
 
 在仓库根目录运行下面的命令，用本轮的 D1 checkpoint 训练海陆双头。冒烟训练可把

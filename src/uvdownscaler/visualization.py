@@ -1721,6 +1721,305 @@ def _plot_diffusion_aggregates(
     return outputs
 
 
+def _validate_period_metric_pair(
+    diffusion_metrics: dict[str, Any], deterministic_metrics: dict[str, Any]
+) -> tuple[str, ...]:
+    if diffusion_metrics.get("stage") != "diffusion" or diffusion_metrics.get("split") != "period":
+        raise ValueError("Diffusion metrics JSON must have stage='diffusion' and split='period'.")
+    if (
+        deterministic_metrics.get("stage") != "deterministic"
+        or deterministic_metrics.get("split") != "period"
+    ):
+        raise ValueError(
+            "Deterministic metrics JSON must have stage='deterministic' and split='period'."
+        )
+    diffusion_period = diffusion_metrics.get("period")
+    deterministic_period = deterministic_metrics.get("period")
+    if not isinstance(diffusion_period, dict) or not isinstance(deterministic_period, dict):
+        raise ValueError("Both period metrics JSONs must contain period metadata.")
+    if diffusion_period != deterministic_period:
+        raise ValueError(
+            "Diffusion and deterministic metrics JSONs describe different periods: "
+            f"{diffusion_period!r} != {deterministic_period!r}."
+        )
+    diffusion_samples = diffusion_metrics.get("samples")
+    deterministic_samples = deterministic_metrics.get("samples")
+    if (
+        isinstance(diffusion_samples, bool)
+        or not isinstance(diffusion_samples, int)
+        or diffusion_samples <= 0
+    ):
+        raise ValueError("Diffusion metrics JSON has an invalid sample count.")
+    if diffusion_samples != deterministic_samples:
+        raise ValueError(
+            "Diffusion and deterministic metrics JSON sample counts differ: "
+            f"{diffusion_samples} != {deterministic_samples!r}."
+        )
+    diffusion_monthly = diffusion_metrics.get("monthly")
+    deterministic_monthly = deterministic_metrics.get("monthly")
+    if not isinstance(diffusion_monthly, dict) or not isinstance(deterministic_monthly, dict):
+        raise ValueError("Both period metrics JSONs must contain monthly metrics.")
+    if set(diffusion_monthly) != set(deterministic_monthly):
+        raise ValueError("Diffusion and deterministic metrics JSON months differ.")
+    months = tuple(sorted(diffusion_monthly))
+    for month in months:
+        left = diffusion_monthly[month]
+        right = deterministic_monthly[month]
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            raise ValueError(f"Monthly metrics for {month} are malformed.")
+        if left.get("samples") != right.get("samples"):
+            raise ValueError(f"Monthly sample counts differ for {month}.")
+        _compare_baseline_values(
+            left.get("baseline_metrics"),
+            right.get("baseline_metrics"),
+            f"monthly.{month}.baseline_metrics",
+        )
+    _compare_baseline_values(
+        diffusion_metrics.get("baseline_metrics"),
+        deterministic_metrics.get("baseline_metrics"),
+        "baseline_metrics",
+    )
+    _validate_period_metric_regions(
+        diffusion_metrics.get("metrics"), "diffusion metrics", "metrics"
+    )
+    _validate_period_metric_regions(
+        deterministic_metrics.get("metrics"), "deterministic metrics", "metrics"
+    )
+    _validate_period_metric_regions(
+        diffusion_metrics.get("baseline_metrics"), "diffusion baseline metrics", "baseline_metrics"
+    )
+    for month in months:
+        _validate_period_metric_regions(
+            diffusion_monthly[month].get("metrics"),
+            f"diffusion monthly metrics for {month}",
+            "metrics",
+        )
+        _validate_period_metric_regions(
+            deterministic_monthly[month].get("metrics"),
+            f"deterministic monthly metrics for {month}",
+            "metrics",
+        )
+        _validate_period_metric_regions(
+            diffusion_monthly[month].get("baseline_metrics"),
+            f"diffusion monthly baseline metrics for {month}",
+            "baseline_metrics",
+        )
+    return months
+
+
+def _validate_period_metric_regions(value: Any, label: str, path: str) -> None:
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} is missing {path}.")
+    for region in _REGIONS:
+        region_values = value.get(region)
+        if not isinstance(region_values, dict):
+            raise ValueError(f"{label} is missing {path}.{region}.")
+        for metric in (
+            "wind_speed_rmse",
+            "wind_direction_mae_deg",
+            "wind_direction_rmse_deg",
+        ):
+            if metric not in region_values:
+                raise ValueError(f"{label} is missing {path}.{region}.{metric}.")
+            metric_value = region_values[metric]
+            if metric_value is None:
+                continue
+            if (
+                isinstance(metric_value, bool)
+                or not isinstance(metric_value, (int, float))
+                or not math.isfinite(metric_value)
+            ):
+                raise ValueError(f"{label} value {path}.{region}.{metric} must be finite or null.")
+
+
+def _period_metric_value(
+    diffusion_metrics: dict[str, Any],
+    deterministic_metrics: dict[str, Any],
+    model: str,
+    region: str,
+    metric: str,
+    *,
+    month: str | None = None,
+) -> float:
+    if model == "baseline":
+        values = (
+            diffusion_metrics["baseline_metrics"]
+            if month is None
+            else diffusion_metrics["monthly"][month]["baseline_metrics"]
+        )
+    elif model == "deterministic":
+        values = (
+            deterministic_metrics["metrics"]
+            if month is None
+            else deterministic_metrics["monthly"][month]["metrics"]
+        )
+    elif model == "diffusion":
+        values = (
+            diffusion_metrics["metrics"]
+            if month is None
+            else diffusion_metrics["monthly"][month]["metrics"]
+        )
+    else:
+        raise ValueError(f"Unknown period model: {model!r}.")
+    value = values.get(region, {}).get(metric)
+    if value is None:
+        return math.nan
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(
+            f"Period metric {model}.{region}.{metric} must be finite or null, received {value!r}."
+        )
+    return float(value)
+
+
+def _period_title(metrics: dict[str, Any]) -> str:
+    period = metrics["period"]
+    return f"{period['start'][:10]} to {period['end'][:10]} (end exclusive)"
+
+
+def _period_model_series() -> tuple[tuple[str, str, str], ...]:
+    return (
+        ("baseline", "Bilinear baseline", "#d9480f"),
+        ("deterministic", "D1 deterministic", "#2b8a3e"),
+        ("diffusion", "Diffusion land/sea", "#1971c2"),
+    )
+
+
+def plot_period_metrics(
+    diffusion_metrics: dict[str, Any],
+    deterministic_metrics: dict[str, Any],
+    output_dir: str | Path,
+) -> list[Path]:
+    """Plot regional bars and monthly lines for wind speed and direction."""
+
+    months = _validate_period_metric_pair(diffusion_metrics, deterministic_metrics)
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    destination = Path(output_dir).expanduser().resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    outputs: list[Path] = []
+    models = _period_model_series()
+    period_title = _period_title(diffusion_metrics)
+
+    figure, axes = plt.subplots(1, 3, figsize=(16, 5), constrained_layout=True)
+    positions = np.arange(len(_REGIONS))
+    width = 0.25
+    bar_metrics = (
+        ("wind_speed_rmse", "Wind speed RMSE (m/s)", "Regional wind-speed RMSE"),
+        ("wind_direction_mae_deg", "Wind direction MAE (deg)", "Regional wind-direction MAE"),
+        ("wind_direction_rmse_deg", "Wind direction RMSE (deg)", "Regional wind-direction RMSE"),
+    )
+    for axis, (metric_key, ylabel, title) in zip(axes, bar_metrics, strict=True):
+        finite_values: list[float] = []
+        for model_index, (model, label, color) in enumerate(models):
+            values = np.asarray(
+                [
+                    _period_metric_value(
+                        diffusion_metrics, deterministic_metrics, model, region, metric_key
+                    )
+                    for region in _REGIONS
+                ],
+                dtype=np.float64,
+            )
+            bars = axis.bar(
+                positions + (model_index - 1) * width,
+                values,
+                width,
+                label=label,
+                color=color,
+            )
+            finite_values.extend(value for value in values if math.isfinite(float(value)))
+            for bar, value in zip(bars, values, strict=True):
+                if not math.isfinite(float(value)):
+                    continue
+                axis.annotate(
+                    f"{float(value):.3f}",
+                    (bar.get_x() + bar.get_width() / 2.0, float(value)),
+                    xytext=(0, 3),
+                    textcoords="offset points",
+                    ha="center",
+                    va="bottom",
+                    fontsize=7,
+                )
+        axis.set_xticks(positions, ("All", "Land", "Sea"))
+        axis.set_ylabel(ylabel)
+        axis.set_title(title)
+        axis.grid(axis="y", alpha=0.25)
+        axis.set_axisbelow(True)
+        maximum = max(finite_values, default=1.0)
+        axis.set_ylim(0.0, maximum * 1.18 if maximum > 0.0 else 1.0)
+    axes[0].legend(fontsize=8)
+    figure.suptitle(f"Regional wind metrics: {period_title}")
+    for extension in ("png", "pdf"):
+        path = destination / f"regional_wind_metrics_comparison.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+
+    figure, axes = plt.subplots(1, 3, figsize=(15, 4.8), constrained_layout=True)
+    for axis, region in zip(axes, _REGIONS, strict=True):
+        for model, label, color in models:
+            monthly_values = [
+                _period_metric_value(
+                    diffusion_metrics,
+                    deterministic_metrics,
+                    model,
+                    region,
+                    "wind_speed_rmse",
+                    month=month,
+                )
+                for month in months
+            ]
+            axis.plot(months, monthly_values, marker="o", label=label, color=color)
+        axis.set_title(f"Monthly wind-speed RMSE: {region.title()}")
+        axis.set_ylabel("m/s")
+        axis.grid(True, alpha=0.25)
+        axis.tick_params(axis="x", rotation=30)
+    axes[0].legend(fontsize=8)
+    figure.suptitle(f"Monthly wind-speed comparison: {period_title}")
+    for extension in ("png", "pdf"):
+        path = destination / f"monthly_wind_speed_comparison.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+
+    figure, axes = plt.subplots(2, 3, figsize=(15, 8.5), constrained_layout=True)
+    direction_rows = (
+        ("wind_direction_mae_deg", "Wind direction MAE (deg)", "MAE"),
+        ("wind_direction_rmse_deg", "Wind direction RMSE (deg)", "RMSE"),
+    )
+    for row, (metric_key, ylabel, row_label) in enumerate(direction_rows):
+        for column, region in enumerate(_REGIONS):
+            axis = axes[row, column]
+            for model, label, color in models:
+                monthly_values = [
+                    _period_metric_value(
+                        diffusion_metrics,
+                        deterministic_metrics,
+                        model,
+                        region,
+                        metric_key,
+                        month=month,
+                    )
+                    for month in months
+                ]
+                axis.plot(months, monthly_values, marker="o", label=label, color=color)
+            axis.set_title(f"Monthly direction {row_label}: {region.title()}")
+            axis.set_ylabel(ylabel)
+            axis.grid(True, alpha=0.25)
+            axis.tick_params(axis="x", rotation=30)
+    axes[0, 0].legend(fontsize=8)
+    figure.suptitle(f"Monthly wind-direction comparison: {period_title}")
+    for extension in ("png", "pdf"):
+        path = destination / f"monthly_wind_direction_comparison.{extension}"
+        figure.savefig(path, dpi=180)
+        outputs.append(path)
+    plt.close(figure)
+    return outputs
+
+
 def _case_rmse(
     prediction: np.ndarray,
     target: np.ndarray,

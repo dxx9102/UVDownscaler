@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,12 @@ from torch import Tensor
 from torch.utils.data import DataLoader
 
 from uvdownscaler.config import ProjectConfig
-from uvdownscaler.data import NetCDFCatalog, UVDownscalerDataset, close_worker_files
+from uvdownscaler.data import (
+    NetCDFCatalog,
+    UVDownscalerDataset,
+    close_worker_files,
+    parse_time_bound,
+)
 from uvdownscaler.inference import (
     Stage,
     WindInference,
@@ -288,157 +294,233 @@ def _build_speed_bins_payload(
     return payload
 
 
-def evaluate_split(
+_DIFFUSION_INFERENCE_KEYS = (
+    "sampler_steps",
+    "ensemble_members",
+    "member_chunk_size",
+    "seed",
+    "sigma_min",
+    "sigma_max",
+    "rho",
+    "inference_batch_size",
+)
+
+
+def _diffusion_inference_values(
+    config: ProjectConfig, overrides: Mapping[str, float | int] | None = None
+) -> dict[str, float | int]:
+    values: dict[str, float | int] = {
+        key: getattr(config.diffusion, key) for key in _DIFFUSION_INFERENCE_KEYS
+    }
+    if overrides is not None:
+        missing = [key for key in _DIFFUSION_INFERENCE_KEYS if key not in overrides]
+        if missing:
+            raise ValueError(
+                "Diffusion inference overrides are missing keys: " + ", ".join(missing)
+            )
+        values.update({key: overrides[key] for key in _DIFFUSION_INFERENCE_KEYS})
+    return values
+
+
+def _validate_inference_grid(catalog: NetCDFCatalog, inference: WindInference) -> None:
+    expected_grid = inference.payload["grid"]
+    if list(catalog.shape) != expected_grid["shape"]:
+        raise ValueError(
+            f"Checkpoint grid shape {expected_grid['shape']} does not match {catalog.shape}."
+        )
+    if not np.allclose(
+        catalog.high_lat, expected_grid["latitude"].numpy(), equal_nan=False
+    ) or not np.allclose(catalog.high_lon, expected_grid["longitude"].numpy(), equal_nan=False):
+        raise ValueError("Checkpoint coordinates do not match source target coordinates.")
+
+
+def _new_region_accumulators() -> dict[str, _RegionAccumulator]:
+    return {name: _RegionAccumulator() for name in _REGION_NAMES}
+
+
+def _new_monthly_bucket() -> dict[str, Any]:
+    return {
+        "samples": 0,
+        "accumulators": _new_region_accumulators(),
+        "baseline_accumulators": _new_region_accumulators(),
+        "speed_bin_accumulators": _new_speed_bin_accumulators(),
+        "baseline_speed_bin_accumulators": _new_speed_bin_accumulators(),
+    }
+
+
+def _sample_case_record(
+    index: int,
+    timestamp: str,
+    prediction: np.ndarray,
+    baseline: np.ndarray,
+    target: np.ndarray,
+    mask: np.ndarray,
+) -> dict[str, Any]:
+    """Compute the finite per-sample fields used for deterministic case selection."""
+
+    valid = (
+        np.isfinite(prediction).all(axis=0)
+        & np.isfinite(baseline).all(axis=0)
+        & np.isfinite(target).all(axis=0)
+    )
+    speed = np.linalg.norm(target, axis=0)
+    model_squared_error = np.where(valid, np.square(prediction - target).sum(axis=0), 0.0)
+    baseline_squared_error = np.where(valid, np.square(baseline - target).sum(axis=0), 0.0)
+    sea_high = valid & (mask <= 0.5) & (speed >= 12.0)
+    sea_high_count = int(sea_high.sum())
+    return {
+        "index": index,
+        "timestamp": timestamp,
+        "model_rmse": (
+            float(np.sqrt(model_squared_error[valid].mean())) if valid.any() else math.nan
+        ),
+        "baseline_rmse": (
+            float(np.sqrt(baseline_squared_error[valid].mean())) if valid.any() else math.nan
+        ),
+        "sea_high_wind_cells": sea_high_count,
+        "sea_high_wind_rmse": (
+            float(np.sqrt(model_squared_error[sea_high].mean())) if sea_high_count else None
+        ),
+    }
+
+
+def _evaluate_dataset(
     config: ProjectConfig,
     *,
     stage: Stage,
-    checkpoint: str,
     split: str,
-    device_request: str = "auto",
-    limit: int | None = None,
-) -> dict[str, Any]:
-    """Evaluate one split and return all/land/sea metrics."""
-
-    device = resolve_device(device_request)
-    # Resolve once so the recorded provenance exactly matches the path loaded below.
-    checkpoint_path = Path(checkpoint).expanduser().resolve()
-    catalog = NetCDFCatalog(config)
-    diffusion_values: dict[str, float | int] = {
-        "sampler_steps": config.diffusion.sampler_steps,
-        "ensemble_members": config.diffusion.ensemble_members,
-        "member_chunk_size": config.diffusion.member_chunk_size,
-        "seed": config.diffusion.seed,
-        "sigma_min": config.diffusion.sigma_min,
-        "sigma_max": config.diffusion.sigma_max,
-        "rho": config.diffusion.rho,
-    }
-    inference = WindInference(stage, str(checkpoint_path), device, diffusion_values, config)
-    if list(catalog.shape) != inference.payload["grid"]["shape"]:
-        raise ValueError(
-            f"Checkpoint grid shape {inference.payload['grid']['shape']} does not match {catalog.shape}."
-        )
-    if not np.allclose(
-        catalog.high_lat, inference.payload["grid"]["latitude"].numpy(), equal_nan=False
-    ) or not np.allclose(
-        catalog.high_lon, inference.payload["grid"]["longitude"].numpy(), equal_nan=False
-    ):
-        raise ValueError("Checkpoint coordinates do not match source target coordinates.")
-    dataset = UVDownscalerDataset(catalog, split, inference.statistics)
-    if limit is not None:
-        dataset.times = dataset.times[:limit]
-    if split == "test" and config.data.cache_high_res:
-        # Apply the limit first so only files needed by this evaluation are preloaded.
-        catalog.ensure_high_res_cached(dataset.times)
-        catalog.log_high_res_cache_summary()
+    checkpoint_path: Path,
+    device: torch.device,
+    inference: WindInference,
+    dataset: UVDownscalerDataset,
+    loader_batch_size: int,
+    collect_sample_records: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     loader = DataLoader(
         dataset,
-        batch_size=inference_loader_batch_size(config, stage),
+        batch_size=loader_batch_size,
         shuffle=False,
         num_workers=0,
     )
-    accumulators = {name: _RegionAccumulator() for name in _REGION_NAMES}
-    baseline_accumulators = {name: _RegionAccumulator() for name in _REGION_NAMES}
+    accumulators = _new_region_accumulators()
+    baseline_accumulators = _new_region_accumulators()
     speed_bin_accumulators = _new_speed_bin_accumulators()
     baseline_speed_bin_accumulators = _new_speed_bin_accumulators()
     monthly: dict[str, dict[str, Any]] = {}
-    loader_batch_size = inference_loader_batch_size(config, stage)
-    for batch_index, batch in enumerate(loader):
-        moved = {key: value.to(device) for key, value in batch.items()}
-        mask = moved["mask"]
-        batch_start = batch_index * loader_batch_size
-        batch_end = batch_start + moved["raw_target"].shape[0]
-        batch_months = [
-            np.datetime_as_string(time, unit="M") for time in dataset.times[batch_start:batch_end]
-        ]
-        if stage == "deterministic":
-            prediction = inference.deterministic_batch(moved)
-            members = None
-        else:
-            members, prediction = inference.diffusion_ensemble(
-                moved, seed=diffusion_batch_seed(inference.seed, batch_index)
-            )
-        region_validities = {
-            "all": torch.ones_like(mask),
-            "land": mask,
-            "sea": 1.0 - mask,
-        }
-        for name, validity in region_validities.items():
-            accumulators[name].add_deterministic(
+    sample_records: list[dict[str, Any]] = []
+    offset = 0
+    try:
+        for batch_index, batch in enumerate(loader):
+            moved = {key: value.to(device) for key, value in batch.items()}
+            mask = moved["mask"]
+            batch_size = moved["raw_target"].shape[0]
+            batch_times = list(dataset.times[offset : offset + batch_size])
+            batch_months = [str(np.datetime_as_string(time, unit="M")) for time in batch_times]
+            if stage == "deterministic":
+                prediction = inference.deterministic_batch(moved)
+                members = None
+            else:
+                members, prediction = inference.diffusion_ensemble(
+                    moved, seed=diffusion_batch_seed(inference.seed, batch_index)
+                )
+            region_validities = {
+                "all": torch.ones_like(mask),
+                "land": mask,
+                "sea": 1.0 - mask,
+            }
+            for name, validity in region_validities.items():
+                accumulators[name].add_deterministic(
+                    prediction,
+                    moved["raw_target"],
+                    validity,
+                    config.evaluation.wind_direction_min_speed,
+                )
+                if members is not None:
+                    accumulators[name].add_ensemble(
+                        members, moved["raw_target"], validity, prediction
+                    )
+                baseline_accumulators[name].add_deterministic(
+                    moved["raw_baseline"],
+                    moved["raw_target"],
+                    validity,
+                    config.evaluation.wind_direction_min_speed,
+                )
+            _accumulate_speed_bins(
+                speed_bin_accumulators,
+                baseline_speed_bin_accumulators,
                 prediction,
                 moved["raw_target"],
-                validity,
-                config.evaluation.wind_direction_min_speed,
-            )
-            if members is not None:
-                accumulators[name].add_ensemble(members, moved["raw_target"], validity, prediction)
-            baseline_accumulators[name].add_deterministic(
                 moved["raw_baseline"],
-                moved["raw_target"],
-                validity,
+                region_validities,
                 config.evaluation.wind_direction_min_speed,
             )
-        _accumulate_speed_bins(
-            speed_bin_accumulators,
-            baseline_speed_bin_accumulators,
-            prediction,
-            moved["raw_target"],
-            moved["raw_baseline"],
-            region_validities,
-            config.evaluation.wind_direction_min_speed,
-        )
-        for month in dict.fromkeys(batch_months):
-            local_indices = [index for index, value in enumerate(batch_months) if value == month]
-            index_tensor = torch.tensor(local_indices, device=device, dtype=torch.long)
-            selected_prediction = prediction.index_select(0, index_tensor)
-            selected_target = moved["raw_target"].index_select(0, index_tensor)
-            selected_baseline = moved["raw_baseline"].index_select(0, index_tensor)
-            selected_members = (
-                members.index_select(1, index_tensor) if members is not None else None
-            )
-            monthly_batch = monthly.setdefault(
-                month,
-                {
-                    "samples": 0,
-                    "accumulators": {name: _RegionAccumulator() for name in _REGION_NAMES},
-                    "baseline_accumulators": {name: _RegionAccumulator() for name in _REGION_NAMES},
-                    "speed_bin_accumulators": _new_speed_bin_accumulators(),
-                    "baseline_speed_bin_accumulators": _new_speed_bin_accumulators(),
-                },
-            )
-            monthly_batch["samples"] += len(local_indices)
-            selected_region_validities = {
-                name: validity.index_select(0, index_tensor)
-                for name, validity in region_validities.items()
-            }
-            for name in region_validities:
-                selected_validity = selected_region_validities[name]
-                monthly_batch["accumulators"][name].add_deterministic(
+            if collect_sample_records:
+                prediction_values = prediction.detach().cpu().numpy()
+                target_values = moved["raw_target"].detach().cpu().numpy()
+                baseline_values = moved["raw_baseline"].detach().cpu().numpy()
+                mask_values = mask.detach().cpu().numpy()[:, 0]
+                for local_index in range(batch_size):
+                    sample_records.append(
+                        _sample_case_record(
+                            offset + local_index,
+                            str(np.datetime_as_string(batch_times[local_index], unit="s")),
+                            prediction_values[local_index],
+                            baseline_values[local_index],
+                            target_values[local_index],
+                            mask_values[local_index],
+                        )
+                    )
+            for month in dict.fromkeys(batch_months):
+                local_indices = [
+                    index for index, value in enumerate(batch_months) if value == month
+                ]
+                index_tensor = torch.tensor(local_indices, device=device, dtype=torch.long)
+                selected_prediction = prediction.index_select(0, index_tensor)
+                selected_target = moved["raw_target"].index_select(0, index_tensor)
+                selected_baseline = moved["raw_baseline"].index_select(0, index_tensor)
+                selected_members = (
+                    members.index_select(1, index_tensor) if members is not None else None
+                )
+                monthly_batch = monthly.setdefault(month, _new_monthly_bucket())
+                monthly_batch["samples"] += len(local_indices)
+                selected_region_validities = {
+                    name: validity.index_select(0, index_tensor)
+                    for name, validity in region_validities.items()
+                }
+                for name in region_validities:
+                    selected_validity = selected_region_validities[name]
+                    monthly_batch["accumulators"][name].add_deterministic(
+                        selected_prediction,
+                        selected_target,
+                        selected_validity,
+                        config.evaluation.wind_direction_min_speed,
+                    )
+                    monthly_batch["baseline_accumulators"][name].add_deterministic(
+                        selected_baseline,
+                        selected_target,
+                        selected_validity,
+                        config.evaluation.wind_direction_min_speed,
+                    )
+                    if selected_members is not None:
+                        monthly_batch["accumulators"][name].add_ensemble(
+                            selected_members,
+                            selected_target,
+                            selected_validity,
+                            selected_prediction,
+                        )
+                _accumulate_speed_bins(
+                    monthly_batch["speed_bin_accumulators"],
+                    monthly_batch["baseline_speed_bin_accumulators"],
                     selected_prediction,
                     selected_target,
-                    selected_validity,
-                    config.evaluation.wind_direction_min_speed,
-                )
-                monthly_batch["baseline_accumulators"][name].add_deterministic(
                     selected_baseline,
-                    selected_target,
-                    selected_validity,
+                    selected_region_validities,
                     config.evaluation.wind_direction_min_speed,
                 )
-                if selected_members is not None:
-                    monthly_batch["accumulators"][name].add_ensemble(
-                        selected_members, selected_target, selected_validity, selected_prediction
-                    )
-            _accumulate_speed_bins(
-                monthly_batch["speed_bin_accumulators"],
-                monthly_batch["baseline_speed_bin_accumulators"],
-                selected_prediction,
-                selected_target,
-                selected_baseline,
-                selected_region_validities,
-                config.evaluation.wind_direction_min_speed,
-            )
-    close_worker_files(dataset)
-    return {
+            offset += batch_size
+    finally:
+        close_worker_files(dataset)
+    result = {
         "stage": stage,
         "split": split,
         "checkpoint": str(checkpoint_path),
@@ -479,6 +561,159 @@ def evaluate_split(
             for month, values in monthly.items()
         },
     }
+    return result, sample_records
+
+
+def _evaluate_selected(
+    config: ProjectConfig,
+    *,
+    stage: Stage,
+    checkpoint: str,
+    split: str,
+    device_request: str,
+    limit: int | None,
+    start: str | np.datetime64 | None,
+    end: str | np.datetime64 | None,
+    diffusion_values: Mapping[str, float | int] | None,
+    collect_sample_records: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if (start is None) != (end is None):
+        raise ValueError("start and end must both be provided for period evaluation.")
+    if limit is not None and limit <= 0:
+        raise ValueError("limit must be positive when provided.")
+    if collect_sample_records and stage != "deterministic":
+        raise ValueError(
+            "Per-sample case selection records are only available for deterministic evaluation."
+        )
+
+    device = resolve_device(device_request)
+    checkpoint_path = Path(checkpoint).expanduser().resolve()
+    catalog = NetCDFCatalog(config)
+    values = _diffusion_inference_values(config, diffusion_values)
+    inference = WindInference(stage, str(checkpoint_path), device, values, config)
+    _validate_inference_grid(catalog, inference)
+    is_period = start is not None
+    period: dict[str, Any] | None = None
+    if start is not None and end is not None:
+        start_time = parse_time_bound(start, label="start")
+        end_time = parse_time_bound(end, label="end")
+        dataset = UVDownscalerDataset(
+            catalog,
+            split,
+            inference.statistics,
+            times=catalog.times_between(start_time, end_time),
+        )
+        period = {
+            "start": str(np.datetime_as_string(start_time, unit="s")),
+            "end": str(np.datetime_as_string(end_time, unit="s")),
+            "end_exclusive": True,
+        }
+    else:
+        dataset = UVDownscalerDataset(catalog, split, inference.statistics)
+    if limit is not None:
+        dataset.times = dataset.times[:limit]
+    if not dataset.times:
+        raise ValueError("No target times remain after filtering.")
+    if config.data.cache_high_res and (is_period or split == "test"):
+        catalog.ensure_high_res_cached(dataset.times)
+        catalog.log_high_res_cache_summary()
+    if stage == "diffusion" and diffusion_values is not None:
+        loader_batch_size = int(values["inference_batch_size"])
+    else:
+        loader_batch_size = inference_loader_batch_size(config, stage)
+    result, sample_records = _evaluate_dataset(
+        config,
+        stage=stage,
+        split=split,
+        checkpoint_path=checkpoint_path,
+        device=device,
+        inference=inference,
+        dataset=dataset,
+        loader_batch_size=loader_batch_size,
+        collect_sample_records=collect_sample_records,
+    )
+    if period is not None:
+        result["period"] = period
+    return result, sample_records
+
+
+def evaluate_split(
+    config: ProjectConfig,
+    *,
+    stage: Stage,
+    checkpoint: str,
+    split: str,
+    device_request: str = "auto",
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate one split and return all/land/sea metrics."""
+
+    result, _ = _evaluate_selected(
+        config,
+        stage=stage,
+        checkpoint=checkpoint,
+        split=split,
+        device_request=device_request,
+        limit=limit,
+        start=None,
+        end=None,
+        diffusion_values=None,
+        collect_sample_records=False,
+    )
+    return result
+
+
+def evaluate_period(
+    config: ProjectConfig,
+    *,
+    stage: Stage,
+    checkpoint: str,
+    start: str | np.datetime64,
+    end: str | np.datetime64,
+    device_request: str = "auto",
+    limit: int | None = None,
+    diffusion_values: Mapping[str, float | int] | None = None,
+) -> dict[str, Any]:
+    """Evaluate complete target samples in the half-open interval ``[start, end)``."""
+
+    result, _ = _evaluate_selected(
+        config,
+        stage=stage,
+        checkpoint=checkpoint,
+        split="period",
+        device_request=device_request,
+        limit=limit,
+        start=start,
+        end=end,
+        diffusion_values=diffusion_values,
+        collect_sample_records=False,
+    )
+    return result
+
+
+def evaluate_period_with_sample_records(
+    config: ProjectConfig,
+    *,
+    checkpoint: str,
+    start: str | np.datetime64,
+    end: str | np.datetime64,
+    device_request: str = "auto",
+    limit: int | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Evaluate D1 over a period and also return per-sample case-selection records."""
+
+    return _evaluate_selected(
+        config,
+        stage="deterministic",
+        checkpoint=checkpoint,
+        split="period",
+        device_request=device_request,
+        limit=limit,
+        start=start,
+        end=end,
+        diffusion_values=None,
+        collect_sample_records=True,
+    )
 
 
 def write_metrics(result: dict[str, Any], path: str | Path) -> None:

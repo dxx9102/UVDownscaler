@@ -193,3 +193,67 @@ def test_evaluate_cli_prints_portable_checkpoint_provenance(
 
     assert code == 0
     assert json.loads(capsys.readouterr().out) == {"checkpoint": "checkpoints/model.ckpt"}
+
+
+def test_evaluate_period_cli_forwards_window_and_report_arguments(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "data:\n  root: ${UVDOWNSCALER_DATA_ROOT}\n"
+        "split:\n  train_years: [2022]\n  val_years: [2023]\n  test_years: [2024]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("UVDOWNSCALER_DATA_ROOT", str(tmp_path))
+    calls = []
+
+    def generate(config, **kwargs):
+        calls.append((config, kwargs))
+        return {
+            "summary": tmp_path / "summary.md",
+            "figures": tmp_path / "figures",
+        }
+
+    monkeypatch.setattr("uvdownscaler.cli.generate_period_report", generate)
+    code = main(
+        [
+            "evaluate-period",
+            "--config",
+            str(config_path),
+            "--deterministic-checkpoint",
+            "deterministic.ckpt",
+            "--diffusion-checkpoint",
+            "diffusion.ckpt",
+            "--start",
+            "2023-11-01",
+            "--end",
+            "2024-03-01",
+            "--output-dir",
+            "reports/period-report",
+            "--device",
+            "cuda",
+            "--limit",
+            "3",
+            "--set",
+            "diffusion.member_chunk_size=4",
+        ]
+    )
+
+    assert code == 0
+    assert len(calls) == 1
+    config, kwargs = calls[0]
+    assert config.data.root == str(tmp_path)
+    assert config.diffusion.member_chunk_size == 4
+    assert kwargs == {
+        "deterministic_checkpoint": "deterministic.ckpt",
+        "diffusion_checkpoint": "diffusion.ckpt",
+        "start": "2023-11-01",
+        "end": "2024-03-01",
+        "output_dir": Path("reports/period-report"),
+        "device_request": "cuda",
+        "limit": 3,
+    }
+    assert json.loads(capsys.readouterr().out) == {
+        "summary": str(tmp_path / "summary.md"),
+        "figures": str(tmp_path / "figures"),
+    }

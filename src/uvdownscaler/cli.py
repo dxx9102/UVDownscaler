@@ -21,6 +21,7 @@ from uvdownscaler.data import (
 )
 from uvdownscaler.errors import UVDownscalerError
 from uvdownscaler.evaluation import evaluate_split, render_metrics, write_metrics
+from uvdownscaler.period_report import generate_period_report
 from uvdownscaler.prediction import predict_split
 from uvdownscaler.training import prepare_residual_statistics, train_stage
 from uvdownscaler.visualization import (
@@ -114,6 +115,29 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate_parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     evaluate_parser.add_argument("--limit", type=int, help="Evaluate only the first N target times")
     evaluate_parser.add_argument("--output", type=Path, help="Optional metrics JSON path")
+
+    period_parser = subparsers.add_parser(
+        "evaluate-period",
+        help="Evaluate D1 and diffusion land/sea heads over a date window and write a report",
+    )
+    _add_common_config(period_parser)
+    period_parser.add_argument(
+        "--deterministic-checkpoint", required=True, help="Deterministic D1 checkpoint bundle"
+    )
+    period_parser.add_argument(
+        "--diffusion-checkpoint", required=True, help="Diffusion land/sea-head checkpoint bundle"
+    )
+    period_parser.add_argument(
+        "--start", required=True, help="Inclusive period start (ISO date or timestamp)"
+    )
+    period_parser.add_argument(
+        "--end", required=True, help="Exclusive period end (ISO date or timestamp)"
+    )
+    period_parser.add_argument(
+        "--output-dir", type=Path, required=True, help="Report directory for metrics and figures"
+    )
+    period_parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    period_parser.add_argument("--limit", type=int, help="Use only the first N period samples")
 
     analysis_parser = subparsers.add_parser(
         "analyze-baseline-residuals", help="Analyze raw interpolated baseline residuals"
@@ -213,6 +237,18 @@ def main(argv: list[str] | None = None) -> int:
             print(rendered)
             if args.output:
                 write_metrics(result, args.output)
+        elif args.command == "evaluate-period":
+            paths = generate_period_report(
+                config,
+                deterministic_checkpoint=args.deterministic_checkpoint,
+                diffusion_checkpoint=args.diffusion_checkpoint,
+                start=args.start,
+                end=args.end,
+                output_dir=args.output_dir,
+                device_request=args.device,
+                limit=args.limit,
+            )
+            print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
         elif args.command == "analyze-baseline-residuals":
             result = analyze_baseline_residuals(config, split=args.split, limit=args.limit)
             paths = write_baseline_analysis(result, args.output_dir)
