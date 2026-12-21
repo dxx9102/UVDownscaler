@@ -17,3 +17,6 @@ data/
 logs/
 reports/
 /.experiment-archives/
+
+# Local round notes (case-insensitive README-ROUND*.md).
+[Rr][Ee][Aa][Dd][Mm][Ee]-[Rr][Oo][Uu][Nn][Dd]*.[Mm][Dd]
