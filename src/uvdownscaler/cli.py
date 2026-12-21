@@ -21,6 +21,7 @@ from uvdownscaler.data import (
 )
 from uvdownscaler.errors import UVDownscalerError
 from uvdownscaler.evaluation import evaluate_split, render_metrics, write_metrics
+from uvdownscaler.gdex_report import generate_gdex_report
 from uvdownscaler.period_report import generate_period_report
 from uvdownscaler.prediction import predict_split
 from uvdownscaler.training import prepare_residual_statistics, train_stage
@@ -139,6 +140,35 @@ def build_parser() -> argparse.ArgumentParser:
     period_parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     period_parser.add_argument("--limit", type=int, help="Use only the first N period samples")
 
+    gdex_parser = subparsers.add_parser(
+        "evaluate-gdex",
+        help="Evaluate D1 and diffusion ensemble mean against interpolated GDEX truth",
+    )
+    _add_common_config(gdex_parser)
+    gdex_parser.add_argument(
+        "--deterministic-checkpoint", required=True, help="Deterministic D1 checkpoint bundle"
+    )
+    gdex_parser.add_argument(
+        "--diffusion-checkpoint", required=True, help="Diffusion land/sea-head checkpoint bundle"
+    )
+    gdex_parser.add_argument(
+        "--gdex-file", required=True, help="Physical u10/v10 GDEX reference NetCDF"
+    )
+    gdex_parser.add_argument(
+        "--mask-file", required=True, help="Explicit static file containing land_sea_mask"
+    )
+    gdex_parser.add_argument(
+        "--start", required=True, help="Inclusive evaluation start (ISO date or timestamp)"
+    )
+    gdex_parser.add_argument(
+        "--end", required=True, help="Exclusive evaluation end (ISO date or timestamp)"
+    )
+    gdex_parser.add_argument(
+        "--output-dir", type=Path, required=True, help="Report directory for metrics and figures"
+    )
+    gdex_parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    gdex_parser.add_argument("--limit", type=int, help="Use only the first N matched samples")
+
     analysis_parser = subparsers.add_parser(
         "analyze-baseline-residuals", help="Analyze raw interpolated baseline residuals"
     )
@@ -247,6 +277,21 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output_dir,
                 device_request=args.device,
                 limit=args.limit,
+            )
+            print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
+        elif args.command == "evaluate-gdex":
+            paths = generate_gdex_report(
+                config,
+                deterministic_checkpoint=args.deterministic_checkpoint,
+                diffusion_checkpoint=args.diffusion_checkpoint,
+                gdex_file=args.gdex_file,
+                mask_file=args.mask_file,
+                start=args.start,
+                end=args.end,
+                output_dir=args.output_dir,
+                device_request=args.device,
+                limit=args.limit,
+                config_path=args.config,
             )
             print(json.dumps({name: str(path) for name, path in paths.items()}, indent=2))
         elif args.command == "analyze-baseline-residuals":

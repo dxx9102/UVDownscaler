@@ -760,14 +760,7 @@ class NetCDFCatalog:
             )
         return values
 
-    def load_sample_arrays(
-        self, timestamp: np.datetime64, files: _WorkerFiles
-    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
-        """Load one sample and return low history, target, elevation, and mask.
-
-        Shapes are (T, variable, lat, lon), (variable, lat, lon), (lat, lon), (lat, lon).
-        """
-
+    def _load_history(self, timestamp: np.datetime64, files: _WorkerFiles) -> NDArray[np.float32]:
         history_times = [
             timestamp - np.timedelta64(offset, "h")
             for offset in range(self.config.data.history_hours, -1, -1)
@@ -791,6 +784,29 @@ class NetCDFCatalog:
                         f"Interpolated {variable} has shape {components[-1].shape}, expected {self.shape}."
                     )
             history.append(np.stack(components, axis=0))
+        return np.stack(history, axis=0)
+
+    def load_inference_arrays(
+        self, timestamp: np.datetime64, files: _WorkerFiles
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+        """Load only model-conditioning history and static fields, never HR truth."""
+
+        history = self._load_history(timestamp, files)
+        elevation = self._load_static_field(files, "elevation")
+        mask = self._load_static_field(files, "land_sea_mask")
+        if not np.all(np.isin(mask, (0.0, 1.0))):
+            raise DataValidationError("land_sea_mask must contain only binary values 0 and 1.")
+        return history, elevation, mask
+
+    def load_sample_arrays(
+        self, timestamp: np.datetime64, files: _WorkerFiles
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+        """Load one sample and return low history, target, elevation, and mask.
+
+        Shapes are (T, variable, lat, lon), (variable, lat, lon), (lat, lon), (lat, lon).
+        """
+
+        history = self._load_history(timestamp, files)
 
         high_location = self.high_time_locations.get(timestamp)
         if high_location is None:
@@ -807,7 +823,7 @@ class NetCDFCatalog:
         mask = self._load_static_field(files, "land_sea_mask")
         if not np.all(np.isin(mask, (0.0, 1.0))):
             raise DataValidationError("land_sea_mask must contain only binary values 0 and 1.")
-        return np.stack(history, axis=0), target, elevation, mask
+        return history, target, elevation, mask
 
     def _load_static_field(self, files: _WorkerFiles, variable: str) -> NDArray[np.float32]:
         dataset = files.get(self.static_file)
@@ -1031,6 +1047,107 @@ class UVDownscalerDataset(Dataset[dict[str, torch.Tensor]]):
 
     def __repr__(self) -> str:
         return f"UVDownscalerDataset(split={self.split!r}, samples={len(self)}, shape={self.catalog.shape})"
+
+
+class UVDownscalerInferenceDataset(Dataset[dict[str, torch.Tensor]]):
+    """Model-input-only dataset that never reads high-resolution target fields."""
+
+    def __init__(
+        self,
+        catalog: NetCDFCatalog,
+        statistics: TrainingStatistics | None,
+        *,
+        times: Iterable[np.datetime64],
+    ) -> None:
+        self.catalog = catalog
+        self.statistics = statistics
+        self.times = [parse_time_bound(timestamp) for timestamp in times]
+        if not self.times:
+            raise DataValidationError("Inference dataset requires at least one target time.")
+        if any(left >= right for left, right in zip(self.times, self.times[1:], strict=False)):
+            raise DataValidationError(
+                "Inference dataset times must be strictly increasing without duplicates."
+            )
+        complete_times = {
+            timestamp for split_times in catalog.split_times.values() for timestamp in split_times
+        }
+        invalid = [timestamp for timestamp in self.times if timestamp not in complete_times]
+        if invalid:
+            raise DataValidationError(
+                f"Inference dataset times are not complete configured samples: {invalid[:3]}."
+            )
+        self._files: _WorkerFiles | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_files"] = None
+        return state
+
+    def __del__(self) -> None:
+        files = getattr(self, "_files", None)
+        if files is not None:
+            files.close()
+
+    def __len__(self) -> int:
+        return len(self.times)
+
+    def _worker_files(self) -> _WorkerFiles:
+        pid = os.getpid()
+        if self._files is None or self._files.pid != pid:
+            if self._files is not None:
+                self._files.close()
+            self._files = _WorkerFiles()
+        return self._files
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        target_time = self.times[index]
+        history, elevation, mask = self.catalog.load_inference_arrays(
+            target_time, self._worker_files()
+        )
+        log_elevation = np.sign(elevation) * np.log1p(np.abs(elevation))
+        land = mask > 0.5
+        if self.statistics is None:
+            wind_for_model = history.transpose(0, 1, 2, 3).copy()
+            terrain_for_model = np.where(land, log_elevation, 0.0)
+            baseline_for_model = history[-1].copy()
+        else:
+            input_means = np.array(
+                [self.statistics.input_wind.u_mean, self.statistics.input_wind.v_mean],
+                dtype=np.float32,
+            )[None, :, None, None]
+            input_stds = np.array(
+                [self.statistics.input_wind.u_std, self.statistics.input_wind.v_std],
+                dtype=np.float32,
+            )[None, :, None, None]
+            target_means = np.array(
+                [self.statistics.target_wind.u_mean, self.statistics.target_wind.v_mean],
+                dtype=np.float32,
+            )[None, :, None, None]
+            target_stds = np.array(
+                [self.statistics.target_wind.u_std, self.statistics.target_wind.v_std],
+                dtype=np.float32,
+            )[None, :, None, None]
+            wind_for_model = (history - input_means) / input_stds
+            baseline_for_model = (history[-1] - target_means[0]) / target_stds[0]
+            terrain_for_model = np.where(
+                land,
+                (log_elevation - self.statistics.terrain.mean) / self.statistics.terrain.std,
+                0.0,
+            )
+        return {
+            "wind": torch.from_numpy(np.ascontiguousarray(wind_for_model, dtype=np.float32)),
+            "terrain": torch.from_numpy(
+                np.ascontiguousarray(terrain_for_model[None, :, :], dtype=np.float32)
+            ),
+            "mask": torch.from_numpy(np.ascontiguousarray(mask[None, :, :], dtype=np.float32)),
+            "baseline": torch.from_numpy(
+                np.ascontiguousarray(baseline_for_model, dtype=np.float32)
+            ),
+            "time_features": torch.from_numpy(periodic_time_features(target_time)),
+        }
+
+    def __repr__(self) -> str:
+        return f"UVDownscalerInferenceDataset(samples={len(self)}, shape={self.catalog.shape})"
 
 
 def _merge_moments(
@@ -1306,7 +1423,9 @@ def make_dataloader(
     )
 
 
-def close_worker_files(dataset: UVDownscalerDataset) -> None:
+def close_worker_files(
+    dataset: UVDownscalerDataset | UVDownscalerInferenceDataset,
+) -> None:
     """Explicitly close handles, mainly for worker shutdown hooks and tests."""
 
     if dataset._files is not None:

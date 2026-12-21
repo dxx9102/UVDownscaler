@@ -551,6 +551,59 @@ scripts/submit_period_evaluation_yhbatch.sh \
 --data-root "$UVDOWNSCALER_DATA_ROOT" --deterministic-checkpoint <D1> --diffusion-checkpoint
 <diffusion> --start 2023-11-01 --end 2024-03-01 --output-dir reports/<run> --device cuda`。
 
+### 基于 GDEX 真值的 D1 与海陆双头扩散模型评估
+
+`evaluate-gdex` 使用显式 GDEX 文件作为真值，比较 D1 与海陆双头扩散集合均值。请在已设置
+`UVDOWNSCALER_DATA_ROOT`（或项目根目录存在可信 `.env`）后手动运行包装器；包装器会创建
+时间戳隔离的 `reports/gdex-evaluation-<YYYYMMDD-HHMMSS>/` 目录并调用 `yhbatch` 提交单卡
+作业：
+
+```bash
+scripts/submit_gdex_evaluation_yhbatch.sh \
+  --deterministic-checkpoint outputs/deterministic-20261203-144959/checkpoints/deterministic.ckpt \
+  --diffusion-checkpoint outputs/diffusion-20261210-152941/checkpoints/diffusion.ckpt \
+  --gdex-file data/uv10/gdex_ifs_10m_uv_20231101_20240229.nc \
+  --mask-file data/uv10/fj_HR_new.nc \
+  --start 2023-11-01 --end 2024-03-01
+```
+
+示例窗口覆盖 2023-11、2023-12、2024-01 和 2024-02。GDEX 为 6 小时时间分辨率，评估只在
+`[start, end)` 内选取 GDEX 与模型目标时刻完全相同的 UTC 时间，不进行时间插值。GDEX 的
+物理 `u10`、`v10` 分量按经纬度双线性空间插值到模型输出网格。当前 GDEX 源覆盖范围为纬度
+`[20.9841823578, 28.9982419253]`、经度 `[115.03125, 124.03125]`；模型网格范围为纬度
+`[21.5, 28.5]`、经度 `[115.5, 123.5]`，全部目标像元均位于 GDEX 源范围内。正式 CLI 使用
+`reject` 边界策略，所有目标像元均采用严格内部双线性插值。任何目标坐标超出 GDEX 源范围时，
+都会在模型推理前明确失败；不进行空间外推，也不使用最近边界值延拓。所需四个源角点任一缺测
+或非有限的目标像元仍记为无效，边界统计会写入 metadata 和 summary。
+
+`--mask-file` 同时用于模型静态输入和评分分区，且必须能与 checkpoint 输出经纬度按坐标
+逐点对齐。该文件按 `1=陆地`、`0=海洋` 提供海陆掩码；`fj_HR_new.nc` 原始纬度顺序与
+checkpoint 输出纬度顺序不同，评估流程先按坐标重排再供模型输入和评分共同使用。两个模型
+都在相同时间、像元和有效掩码上配对统计 `all/land/sea` 及逐月的风速 RMSE、风向 RMSE、
+矢量 RMSE 和 `diffusion - D1` 差值；风向 RMSE 使用最短圆周角差，并沿用真值风速下限
+`evaluation.wind_direction_min_speed`。扩散指标使用固定 checkpoint 采样设置和确定性随机
+种子的集合均值。
+
+典型、最好、最差和高风案例只使用 GDEX 真值与 D1 样本指标选取，扩散结果不参与排序。
+运行目录包含：
+
+- `metrics/deterministic.json`、`metrics/diffusion.json`、`metrics/paired_comparison.json`：
+  两个模型的总体与月度区域指标及配对差值和共同分母。
+- `metrics/alignment.json`：时间交集计数、空间插值规则、掩码与 checkpoint 网格校验信息。
+- `figures/regional_wind_metrics_comparison.png|pdf`：all、land、sea 风速与风向 RMSE 柱状图。
+- `figures/monthly_wind_speed_comparison.png|pdf`、
+  `figures/monthly_wind_direction_comparison.png|pdf`：逐月分区域折线图。
+- `figures/cases/<label>.png|pdf`：GDEX 真值、D1 与扩散集合均值的风场和二者误差案例图。
+- `case_summary.json`、`summary.md`、`metadata.json`：案例选择、中文汇总和输入来源记录。
+
+`--config`、`--limit` 和合法 `--set section.key=value` 会透传；`--output-dir`、`--device`、
+`--stage`、`--split` 和 `data.root` 由脚本管理。直接调用时的等价命令为
+`uvdownscaler evaluate-gdex --config configs/default.yaml --data-root
+"$UVDOWNSCALER_DATA_ROOT" --deterministic-checkpoint <D1> --diffusion-checkpoint <diffusion>
+--gdex-file <GDEX.nc> --mask-file <fj_HR_new.nc> --start 2023-11-01 --end 2024-03-01
+--output-dir reports/<run> --device cuda`。现有 checkpoint 未嵌入静态掩码内容哈希，metadata
+会记录本次掩码网格和对齐结果指纹，但不能据此证明训练阶段使用的掩码来源。
+
 ### 扩散海陆双头对照实验
 
 在仓库根目录运行下面的命令，用本轮的 D1 checkpoint 训练海陆双头。冒烟训练可把
